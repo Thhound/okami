@@ -1,0 +1,44 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/okami-theme",
+    "crates/okami-core",
+    "crates/okami-ui",
+    "crates/okami-obi",
+    "crates/okami-suzu",
+    "crates/okami-koma",
+    "crates/okami-mado",
+    "crates/okami-cho",
+    "crates/okami-hibiki",
+    "crates/okami-miru",
+    "crates/okami-myaku",
+    "crates/okami-tana",
+    "crates/okami-bin",
+]
+
+[workspace.package]
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+gpui = { version = "=0.3.0", default-features = false, features = ["font-kit", "wayland", "x11"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "x11"] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zbus = { version = "5.19", default-features = false, features = ["async-io"] }
+smol = "2.0"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "qoi", "rayon", "tga", "tiff", "webp"] }
+smallvec = "1"
+mlua = { version = "0.10", features = ["lua54", "vendored"] }
+
+okami-theme = { path = "crates/okami-theme" }
+okami-core = { path = "crates/okami-core" }
+okami-ui = { path = "crates/okami-ui" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

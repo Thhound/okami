@@ -1,0 +1,13 @@
+[package]
+name = "okami-hibiki"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+libc.workspace = true
+okami-theme.workspace = true
+okami-core.workspace = true
+okami-ui.workspace = true

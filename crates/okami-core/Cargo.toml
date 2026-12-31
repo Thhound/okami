@@ -1,0 +1,11 @@
+[package]
+name = "okami-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+mlua.workspace = true
+okami-theme.workspace = true
+serde.workspace = true

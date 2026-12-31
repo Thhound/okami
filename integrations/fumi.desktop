@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Fumi
+GenericName=Notas
+Comment=Notas rápidas por aplicativo e espaço de trabalho
+Exec=fumi --toggle
+Icon=accessories-text-editor
+Terminal=false
+Categories=Office;Utility;
+StartupWMClass=fumi

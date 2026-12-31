@@ -1,0 +1,17 @@
+[package]
+name = "okami-miru"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gpui.workspace = true
+gpui_platform.workspace = true
+image.workspace = true
+smallvec.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+okami-theme.workspace = true
+okami-core.workspace = true
+okami-ui.workspace = true
