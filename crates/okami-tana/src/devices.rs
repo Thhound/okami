@@ -707,10 +707,11 @@ pub fn parse_gvfs_sftp_path(
     let mount_root = base.join(&first);
     let sub: PathBuf = comps.collect();
 
+    let mut port=22u16;
     let mut host = String::new();
     let mut user = String::new();
     for tok in first.trim_start_matches("sftp:").split(',') {
-        if let Some(h) = tok.strip_prefix("host=") {
+        if let Some(raw)=tok.strip_prefix("port="){port=raw.parse().ok()?;} else if let Some(h) = tok.strip_prefix("host=") {
             host = h.to_string();
         } else if let Some(u) = tok.strip_prefix("user=") {
             user = u.to_string();
@@ -719,7 +720,7 @@ pub fn parse_gvfs_sftp_path(
 
     let label = bookmarks
         .iter()
-        .find(|b| b.host == host && (b.user.is_empty() || user.is_empty() || b.user == user))
+        .find(|b| b.host == host && (if b.port==0 {22}else{b.port})==port && (b.user.is_empty() || user.is_empty() || b.user == user))
         .map(|b| b.name.clone())
         .unwrap_or_else(|| {
             if !user.is_empty() && !host.is_empty() {
@@ -757,7 +758,7 @@ pub fn find_gvfs_sftp_mount(bm: &SshBookmark) -> Option<PathBuf> {
             || tokens.iter().any(|t| *t == user_key)
             || !tokens.iter().any(|t| t.starts_with("user="));
         let port_ok = if bm.port == 22 || bm.port == 0 {
-            !tokens.iter().any(|t| t.starts_with("port="))
+            !tokens.iter().any(|t| t.starts_with("port=")) || tokens.contains(&"port=22")
         } else {
             tokens.iter().any(|t| *t == port_key)
         };
@@ -934,9 +935,12 @@ mod tests {
             port: 22,
             remote_path: "/".into(),
         };
-        let p = PathBuf::from(
-            "/run/user/1000/gvfs/sftp:host=192.0.2.20,user=servidor/home/docs",
-        );
+        let mut alternate=bm.clone();
+        alternate.port=2222;
+        alternate.name="alternativo".into();
+        let custom=gvfs_dir().join("sftp:host=192.0.2.20,user=servidor,port=2222/home/docs");
+        assert_eq!(parse_gvfs_sftp_path(&custom,&[bm.clone(),alternate]).unwrap().0,"alternativo");
+        let p = gvfs_dir().join("sftp:host=192.0.2.20,user=servidor/home/docs");
         let parsed = parse_gvfs_sftp_path(&p, &[bm]).unwrap();
         assert_eq!(parsed.0, "servidor");
         assert_eq!(parsed.2, PathBuf::from("home/docs"));

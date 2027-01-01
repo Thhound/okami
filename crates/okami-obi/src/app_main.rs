@@ -127,14 +127,18 @@ impl ObiView {
             }))
         };
 
-        // 5. Clock + live Okami Lua theme watcher (checks every 450ms for instant theme reaction)
+        // 5. Clock aligned to exact second boundary + live Okami Lua theme watcher
         {
             let tx_c = tx.clone();
             std::thread::spawn(move || {
                 let mut last_clock = format_clock_pt_br();
                 let mut last_sig = UiPalette::current_signature();
                 loop {
-                    std::thread::sleep(Duration::from_millis(450));
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64;
+                    std::thread::sleep(next_clock_tick_delay(now_ms));
                     let now = format_clock_pt_br();
                     if now != last_clock {
                         last_clock = now.clone();
@@ -464,11 +468,12 @@ impl Render for ObiView {
                         )
                         .on_mouse_down(
                             MouseButton::Right,
-                            cx.listener(move |_, ev: &gpui::MouseDownEvent, _, _| {
+                            cx.listener(move |_, ev: &gpui::MouseDownEvent, window, _| {
                                 h_r.context(
                                     bus_r.clone(),
                                     path_r.clone(),
                                     f32::from(ev.position.x) as i32,
+                                    f32::from(window.viewport_size().width) as i32,
                                 );
                             }),
                         )
@@ -489,46 +494,9 @@ impl Render for ObiView {
         let suzu_dnd = self.suzu.dnd;
         let suzu_open = self.suzu.center_open;
         let suzu_count = self.suzu.count;
-        let suzu_label = if suzu_dnd {
-            if suzu_count > 0 {
-                format!("󰂛 {suzu_count}")
-            } else {
-                "󰂛 DND".into()
-            }
-        } else if suzu_count > 0 {
-            format!("󰂚 {suzu_count}")
-        } else {
-            "󰂚".into()
-        };
-
-        let suzu_bg = if suzu_open {
-            p.accent.into()
-        } else if suzu_dnd {
-            p.danger_bg.into()
-        } else if suzu_count > 0 {
-            p.selected.into()
-        } else {
-            cap_bg
-        };
-        let suzu_fg = if suzu_open {
-            p.accent_fg
-        } else if suzu_dnd {
-            p.danger
-        } else if suzu_count > 0 {
-            p.accent
-        } else {
-            p.text_muted
-        };
-        let suzu_border = if suzu_open {
-            p.accent.into()
-        } else if suzu_dnd {
-            p.danger.into()
-        } else if suzu_count > 0 {
-            p.accent.into()
-        } else {
-            cap_border
-        };
-
+        let suzu_label=if suzu_dnd{"󰂛"}else{"󰂚"};
+        let suzu_bg=if suzu_open{p.selected.into()}else{cap_bg};
+        let suzu_fg=if suzu_dnd{p.danger}else if suzu_count>0||suzu_open{p.accent}else{p.text_muted};
         let suzu_bin_r = format!("{bin_dir}/suzu");
         let suzu_bin_l = suzu_bin_r.clone();
         right_group = right_group.child(
@@ -539,7 +507,7 @@ impl Render for ObiView {
                 .rounded(px(island_r))
                 .bg(suzu_bg)
                 .border_1()
-                .border_color(suzu_border)
+                .border_color(cap_border).gap_1()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -561,7 +529,8 @@ impl Render for ObiView {
                 .on_click(cx.listener(move |_, _, _, _| {
                     spawn_detached(&suzu_bin_l, &["--toggle"]);
                 }))
-                .child(suzu_label),
+                .child(suzu_label)
+                .when(suzu_count>0,|el|el.child(div().rounded_full().px(px(5.)).text_size(px(10.)).bg(if suzu_dnd{p.danger_bg}else{p.selected}).child(if suzu_count>99{"99+".into()}else{suzu_count.to_string()}))),
         );
 
         // 3. PipeWire audio capsule
@@ -580,7 +549,7 @@ impl Render for ObiView {
             format!("{audio_icon} {}%", self.audio.pct)
         };
 
-        let cho_bin = format!("{bin_dir}/cho");
+        let volumes_bin = format!("{bin_dir}/koma");
         right_group = right_group.child(
             div()
                 .id("obi-audio")
@@ -616,7 +585,7 @@ impl Render for ObiView {
                     }),
                 )
                 .on_click(cx.listener(move |_, _, _, _| {
-                    spawn_detached(&cho_bin, &["--toggle", "--tab", "mixer"]);
+                    spawn_detached(&volumes_bin, &["--toggle", "--tab", "volumes"]);
                 }))
                 .child(if self.audio.outputs>1{format!("{audio_text} · {} saídas",self.audio.outputs)}else{audio_text}),
         );
@@ -756,4 +725,21 @@ pub fn run() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+fn next_clock_tick_delay(now_ms: u64) -> Duration {
+    let rem = 1000 - (now_ms % 1000);
+    Duration::from_millis(rem.max(10))
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn clock_tick_aligns_to_exact_second_boundary() {
+        assert_eq!(next_clock_tick_delay(1_000), Duration::from_millis(1000));
+        assert_eq!(next_clock_tick_delay(1_250), Duration::from_millis(750));
+        assert_eq!(next_clock_tick_delay(1_999), Duration::from_millis(10));
+    }
 }

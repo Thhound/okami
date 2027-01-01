@@ -737,16 +737,6 @@ pub fn probe_tailscale() -> TailscaleStatus {
     parse_tailscale_status(&raw, &self_ip)
 }
 
-#[allow(dead_code)]
-pub fn open_server_sftp_in_tana(cfg: &ServerConfig) {
-    let target_ip = if !cfg.tailscale_ip.is_empty() {
-        cfg.tailscale_ip.as_str()
-    } else {
-        cfg.ip.as_str()
-    };
-    open_server_sftp_in_tana_at(cfg, target_ip, &cfg.sftp_path);
-}
-
 pub fn open_server_sftp_in_tana_at(cfg: &ServerConfig, target_ip: &str, remote_path: &str) {
     let user_pfx = if cfg.ssh_user.is_empty() {
         String::new()
@@ -1011,7 +1001,11 @@ fn read_meminfo() -> (f32, f32, f32, f32, f32) {
 }
 
 fn find_hwmon_temp(names: &[&str]) -> Option<PathBuf> {
-    let rd = fs::read_dir("/sys/class/hwmon").ok()?;
+    find_hwmon_temp_in(Path::new("/sys/class/hwmon"), names)
+}
+
+fn find_hwmon_temp_in(hwmon_root: &Path, names: &[&str]) -> Option<PathBuf> {
+    let rd = fs::read_dir(hwmon_root).ok()?;
     for e in rd.flatten() {
         let p = e.path();
         let n = fs::read_to_string(p.join("name"))
@@ -1029,8 +1023,12 @@ fn find_hwmon_temp(names: &[&str]) -> Option<PathBuf> {
 }
 
 fn find_dedicated_gpu_dir() -> Option<PathBuf> {
+    find_dedicated_gpu_dir_in(Path::new("/sys/class/drm"))
+}
+
+fn find_dedicated_gpu_dir_in(drm_root: &Path) -> Option<PathBuf> {
     let mut best: Option<(u64, PathBuf)> = None;
-    let rd = fs::read_dir("/sys/class/drm").ok()?;
+    let rd = fs::read_dir(drm_root).ok()?;
     for e in rd.flatten() {
         let n = e.file_name().to_string_lossy().into_owned();
         if !n.starts_with("card") || n.contains('-') {
@@ -1232,11 +1230,13 @@ fn ping_once_ms(host: &str) -> Option<f32> {
     num.parse::<f32>().ok()
 }
 
+const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
 fn tcp_open(ip: &str, port: u16) -> bool {
     let Ok(addr) = format!("{ip}:{port}").parse::<SocketAddr>() else {
         return false;
     };
-    TcpStream::connect_timeout(&addr, Duration::from_millis(450)).is_ok()
+    TcpStream::connect_timeout(&addr, TCP_PROBE_TIMEOUT).is_ok()
 }
 
 fn extract_json_str(block: &str, key: &str) -> Option<String> {
@@ -1335,6 +1335,68 @@ mod tests {
         okami_core::atomic::write_atomic_str(&path, r#"{"bar_style": "desconhecido"}"#).unwrap();
         assert_eq!(KomaSettings::load_from(&path).bar_style, BarStyle::Capsula);
 
+        // Corrupted/truncated JSON falls back safely to Capsula
+        okami_core::atomic::write_atomic_str(&path, r#"{"bar_style": "broken"#).unwrap();
+        assert_eq!(KomaSettings::load_from(&path).bar_style, BarStyle::Capsula);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hwmon_and_gpu_discovery_in_temp_sysfs() {
+        let dir = std::env::temp_dir().join(format!("koma-test-sysfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        // Missing roots return None without panic
+        assert!(find_hwmon_temp_in(&dir.join("no-hwmon"), &["k10temp"]).is_none());
+        assert!(find_dedicated_gpu_dir_in(&dir.join("no-drm")).is_none());
+
+        // Dynamic hwmon discovery (index independent)
+        let hw0 = dir.join("hwmon/hwmon0");
+        let hw7 = dir.join("hwmon/hwmon7");
+        fs::create_dir_all(&hw0).unwrap();
+        fs::create_dir_all(&hw7).unwrap();
+        fs::write(hw0.join("name"), "nvme\n").unwrap();
+        fs::write(hw7.join("name"), "k10temp\n").unwrap();
+        fs::write(hw7.join("temp1_input"), "54250\n").unwrap();
+
+        let temp_path = find_hwmon_temp_in(&dir.join("hwmon"), &["k10temp", "coretemp"]).unwrap();
+        assert_eq!(temp_path, hw7.join("temp1_input"));
+        assert!((read_millideg(&temp_path).unwrap() - 54.25).abs() < 0.01);
+
+        // Invalid value degrades gracefully to None
+        fs::write(hw7.join("temp1_input"), "not-a-number\n").unwrap();
+        assert!(read_millideg(&temp_path).is_none());
+
+        // Dynamic AMD GPU discovery picks dedicated card with larger VRAM
+        let card0 = dir.join("drm/card0/device");
+        let card1 = dir.join("drm/card1/device");
+        let card1_hw = card1.join("hwmon/hwmon4");
+        fs::create_dir_all(&card0).unwrap();
+        fs::create_dir_all(&card1_hw).unwrap();
+        fs::write(card0.join("gpu_busy_percent"), "5\n").unwrap();
+        fs::write(card0.join("mem_info_vram_total"), "536870912\n").unwrap();
+        fs::write(card1.join("gpu_busy_percent"), "42\n").unwrap();
+        fs::write(card1.join("mem_info_vram_total"), "8589934592\n").unwrap();
+        fs::write(card1_hw.join("temp1_input"), "61000\n").unwrap();
+        fs::write(card1_hw.join("power1_average"), "110000000\n").unwrap();
+
+        let gpu_dir = find_dedicated_gpu_dir_in(&dir.join("drm")).unwrap();
+        assert_eq!(gpu_dir, card1);
+        let (t, pwr, fan) = find_gpu_hwmon(Some(&gpu_dir));
+        assert!(t.is_some());
+        assert!(pwr.is_some());
+        assert!(fan.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_probe_timeout_is_bounded_under_300ms() {
+        assert!(TCP_PROBE_TIMEOUT <= Duration::from_millis(300));
+        let start = Instant::now();
+        // Loopback closed port or non-routable IP returns quickly and within budget
+        let _ = tcp_open("127.0.0.1", 1);
+        assert!(start.elapsed() < Duration::from_millis(450));
     }
 }

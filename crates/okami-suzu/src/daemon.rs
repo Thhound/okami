@@ -34,6 +34,8 @@ struct DaemonState {
     history: Vec<NotifItem>,
     center_open: bool,
     paused_id: Option<u32>,
+    pause_started: Instant,
+    ui_epoch: u64,
     config: SuzuConfig,
     ui_clients: Vec<UnixStream>,
     status_clients: Vec<UnixStream>,
@@ -54,6 +56,8 @@ impl DaemonState {
             history,
             center_open: false,
             paused_id: None,
+            pause_started: Instant::now(),
+            ui_epoch: 0,
             config,
             ui_clients: Vec::new(),
             status_clients: Vec::new(),
@@ -127,6 +131,8 @@ impl DaemonState {
         self.broadcast_status();
         let need_ui = self.center_open || !self.toasts.is_empty();
         if !need_ui {
+            self.last_ui_spawn = None;
+            self.ui_epoch = self.ui_epoch.wrapping_add(1);
             if !self.ui_clients.is_empty() {
                 self.broadcast_msg(&DaemonMessage::ShutdownUi);
                 self.ui_clients.clear();
@@ -158,7 +164,7 @@ impl DaemonState {
         id
     }
 
-    fn remove_if_unused_icon(&self, icon: &Option<String>, skip_id: u32) {
+    fn remove_if_unused_icon(&self, icon: &Option<String>) {
         let Some(path) = icon else {
             return;
         };
@@ -166,18 +172,32 @@ impl DaemonState {
             .toasts
             .iter()
             .chain(self.history.iter())
-            .any(|n| n.id != skip_id && n.icon_path.as_deref() == Some(path.as_str()));
+            .any(|n| n.icon_path.as_deref() == Some(path.as_str()));
         if !still_used {
             cleanup_icon_file(icon);
         }
     }
 }
 
+fn overflow_toast(items: &[NotifItem]) -> Option<usize> {
+    let app = &items.first()?.app_name;
+    let local = items.iter().filter(|n| &n.app_name == app).count() > 8;
+    if !local && items.len() <= 32 {
+        return None;
+    }
+    let eligible = |n: &NotifItem| !local || &n.app_name == app;
+    items.iter().rposition(|n| eligible(n) && n.urgency != Urgency::Critical)
+        .or_else(|| items.iter().rposition(eligible))
+}
+
 fn spawn_ui_process() {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let mut cmd = Command::new(&exe);
+    // An atomic update can unlink the daemon binary while it is still running.
+    let mut cmd = Command::new("/proc/self/exe");
+    use std::os::unix::process::CommandExt;
+    cmd.arg0(exe.to_string_lossy().trim_end_matches(" (deleted)"));
     let is_standalone_suzu = exe
         .file_name()
         .map(|n| n.to_string_lossy().eq_ignore_ascii_case("suzu"))
@@ -290,6 +310,9 @@ fn extract_image_struct(notif_id: u32, s: &Structure<'_>) -> Option<String> {
     };
     let bytes: Vec<u8> = match &fields[6] {
         Value::Array(arr) => {
+            if !crate::protocol::valid_hint(width,height,rowstride,has_alpha,bits_per_sample,channels,arr.len()) {
+                return None;
+            }
             let mut buf = Vec::with_capacity(arr.len());
             for item in arr.iter() {
                 if let Value::U8(b) = item {
@@ -464,7 +487,7 @@ impl NotificationServer {
             let max_hist = st.config.max_history;
             while st.history.len() > max_hist {
                 if let Some(evicted) = st.history.pop() {
-                    st.remove_if_unused_icon(&evicted.icon_path, evicted.id);
+                    st.remove_if_unused_icon(&evicted.icon_path);
                 }
             }
             st.save_history();
@@ -477,6 +500,17 @@ impl NotificationServer {
                 st.toasts.remove(pos);
             }
             st.toasts.insert(0, item);
+            // Bound even persistent toasts. Prefer evicting older non-critical alerts.
+            if let Some(index) = overflow_toast(&st.toasts) {
+                let old = st.toasts.remove(index);
+                if st.paused_id == Some(old.id) {
+                    st.paused_id = None;
+                }
+                st.remove_if_unused_icon(&old.icon_path);
+                let _ = self.shared.dbus_tx.try_send(DbusOutSignal::Closed {
+                    id: old.id, reason: 1,
+                });
+            }
             st.sync_ui();
             self.shared.timer_cv.notify_all();
         } else if st.center_open {
@@ -501,7 +535,7 @@ impl NotificationServer {
             }
             st.save_history();
         }
-        st.remove_if_unused_icon(&removed_icon, id);
+        st.remove_if_unused_icon(&removed_icon);
         st.sync_ui();
         drop(st);
         let _ = self
@@ -623,9 +657,7 @@ fn handle_command(shared: &Arc<SharedDaemon>, cmd: ClientCommand, stream: &UnixS
             if let Some(pos) = st.toasts.iter().position(|n| n.id == id) {
                 let item = st.toasts.remove(pos);
                 removed = true;
-                if item.transient {
-                    st.remove_if_unused_icon(&item.icon_path, item.id);
-                }
+                st.remove_if_unused_icon(&item.icon_path);
             }
             if st.toasts.is_empty() {
                 st.paused_id = None;
@@ -643,9 +675,7 @@ fn handle_command(shared: &Arc<SharedDaemon>, cmd: ClientCommand, stream: &UnixS
             let ids: Vec<u32> = st.toasts.iter().map(|n| n.id).collect();
             let old = std::mem::take(&mut st.toasts);
             for item in old {
-                if item.transient {
-                    st.remove_if_unused_icon(&item.icon_path, item.id);
-                }
+                st.remove_if_unused_icon(&item.icon_path);
             }
             st.paused_id = None;
             st.sync_ui();
@@ -661,7 +691,7 @@ fn handle_command(shared: &Arc<SharedDaemon>, cmd: ClientCommand, stream: &UnixS
         ClientCommand::RemoveHistory { id } => {
             if let Some(pos) = st.history.iter().position(|n| n.id == id) {
                 let old = st.history.remove(pos);
-                st.remove_if_unused_icon(&old.icon_path, old.id);
+                st.remove_if_unused_icon(&old.icon_path);
                 st.save_history();
             }
             st.sync_ui();
@@ -670,7 +700,7 @@ fn handle_command(shared: &Arc<SharedDaemon>, cmd: ClientCommand, stream: &UnixS
         ClientCommand::ClearHistory => {
             let old = std::mem::take(&mut st.history);
             for item in old {
-                st.remove_if_unused_icon(&item.icon_path, item.id);
+                st.remove_if_unused_icon(&item.icon_path);
             }
             st.save_history();
             st.sync_ui();
@@ -708,6 +738,7 @@ fn handle_command(shared: &Arc<SharedDaemon>, cmd: ClientCommand, stream: &UnixS
             let id=id.filter(|id|st.toasts.iter().any(|n|n.id==*id));
             if st.paused_id!=id {
                 st.paused_id=id;
+                st.pause_started=Instant::now();
                 let snap = DaemonMessage::Snapshot(st.snapshot());
                 st.broadcast_msg(&snap);
                 shared.timer_cv.notify_all();
@@ -739,7 +770,7 @@ fn run_socket_server(shared: Arc<SharedDaemon>) {
             };
             let reader = BufReader::new(reader_stream);
             let mut writer = conn;
-            let mut is_ui_subscriber = false;
+            let mut subscribed_epoch = None;
             let mut is_persistent = false;
 
             for line in reader.lines().map_while(Result::ok) {
@@ -751,7 +782,7 @@ fn run_socket_server(shared: Arc<SharedDaemon>) {
                     continue;
                 };
                 if matches!(cmd, ClientCommand::Subscribe) {
-                    is_ui_subscriber = true;
+                    subscribed_epoch = Some(shared.state.lock().unwrap().ui_epoch);
                     is_persistent = true;
                 } else if matches!(cmd, ClientCommand::SubscribeStatus) {
                     is_persistent = true;
@@ -768,8 +799,10 @@ fn run_socket_server(shared: Arc<SharedDaemon>) {
                 }
             }
 
-            if is_ui_subscriber {
+            if let Some(epoch) = subscribed_epoch {
                 let mut st = shared.state.lock().unwrap();
+                // A retired window can disconnect after a new one was requested.
+                if epoch != st.ui_epoch { return; }
                 // Prune dead UI sockets; if none left, ensure center_open & timers_paused reset cleanly
                 let ping = DaemonMessage::Snapshot(st.snapshot());
                 st.broadcast_msg(&ping);
@@ -789,12 +822,13 @@ fn run_timer_thread(shared: Arc<SharedDaemon>) {
     loop {
         let mut st = shared.state.lock().unwrap();
         // Zero CPU wakeups when idle!
-        while !st.toasts.iter().any(|n| n.timeout_ms > 0 && Some(n.id)!=st.paused_id)
+        while !st.toasts.iter().any(|n| n.timeout_ms > 0)
         {
             st = shared.timer_cv.wait(st).unwrap();
         }
         drop(st);
 
+        let tick_started = Instant::now();
         thread::sleep(Duration::from_millis(TICK_MS));
 
         let mut st = shared.state.lock().unwrap();
@@ -803,12 +837,17 @@ fn run_timer_thread(shared: Arc<SharedDaemon>) {
         }
 
         let mut expired: Vec<u32> = Vec::new();
+        let elapsed = tick_started.elapsed().as_millis() as u64;
+        // A lost pointer-leave must never turn a timed toast into a permanent one.
+        if st.paused_id.is_some() && st.pause_started.elapsed() >= Duration::from_secs(2) {
+            st.paused_id = None;
+        }
         let paused=st.paused_id;
         let mut any_ticked = false;
         for item in &mut st.toasts {
             if item.timeout_ms > 0 && Some(item.id)!=paused {
                 any_ticked = true;
-                item.remaining_ms = item.remaining_ms.saturating_sub(TICK_MS);
+                item.remaining_ms = item.remaining_ms.saturating_sub(elapsed);
                 if item.remaining_ms == 0 {
                     expired.push(item.id);
                 }
@@ -826,9 +865,7 @@ fn run_timer_thread(shared: Arc<SharedDaemon>) {
                 }
             });
             for item in removed_items {
-                if item.transient {
-                    st.remove_if_unused_icon(&item.icon_path, item.id);
-                }
+                st.remove_if_unused_icon(&item.icon_path);
             }
             if st.toasts.is_empty() {
                 st.paused_id = None;
@@ -891,6 +928,13 @@ pub fn run_daemon() -> Result<(), Box<dyn std::error::Error>> {
             .interface::<_, NotificationServer>("/org/freedesktop/Notifications")
             .await?;
 
+        let events = NotificationServer { shared: shared.clone() };
+        thread::Builder::new().name("suzu-events".into()).spawn(move || {
+            crate::events::watch(|title, body| {
+                events.notify("Sistema".into(), 0, String::new(), title, body,
+                    Vec::new(), HashMap::new(), -1);
+            });
+        })?;
         while let Ok(sig) = dbus_rx.recv().await {
             let emitter = iface_ref.signal_emitter();
             match sig {
@@ -946,5 +990,77 @@ pub fn copy_to_clipboard(text: &str) {
             let _ = stdin.write_all(text.as_bytes());
         }
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_test_iface() -> (NotificationServer, smol::channel::Receiver<DbusOutSignal>) {
+        let (dbus_tx, dbus_rx) = smol::channel::bounded(16);
+        let shared = Arc::new(SharedDaemon {
+            state: Mutex::new(DaemonState {
+                next_id: 1,
+                config: SuzuConfig::default(),
+                toasts: Vec::new(),
+                history: Vec::new(),
+                center_open: false,
+                paused_id: None,
+                pause_started: Instant::now(),
+                ui_epoch: 0,
+                ui_clients: Vec::new(),
+                status_clients: Vec::new(),
+                last_ui_spawn: Some(Instant::now()),
+            }),
+            timer_cv: Condvar::new(),
+            dbus_tx,
+        });
+        (NotificationServer { shared }, dbus_rx)
+    }
+
+    #[test]
+    fn replaces_id_updates_in_place_and_close_emits_signal() {
+        let (iface, dbus_rx) = make_test_iface();
+        let id1 = iface.notify(
+            "Spotify".into(),
+            0,
+            "".into(),
+            "Faixa 1".into(),
+            "Artista A".into(),
+            vec![],
+            HashMap::new(),
+            5000,
+        );
+        let id2 = iface.notify(
+            "Spotify".into(),
+            id1,
+            "".into(),
+            "Faixa 2".into(),
+            "Artista B".into(),
+            vec![],
+            HashMap::new(),
+            5000,
+        );
+        assert_eq!(id1, id2);
+        {
+            let st = iface.shared.state.lock().unwrap();
+            assert_eq!(st.toasts.len(), 1);
+            assert_eq!(st.toasts[0].id, id1);
+            assert_eq!(st.toasts[0].summary, "Faixa 2");
+        }
+
+        iface.close_notification(id1);
+        {
+            let st = iface.shared.state.lock().unwrap();
+            assert!(st.toasts.is_empty());
+        }
+        match dbus_rx.try_recv().expect("NotificationClosed signal") {
+            DbusOutSignal::Closed { id, reason } => {
+                assert_eq!(id, id1);
+                assert_eq!(reason, 3);
+            }
+            _ => panic!("expected Closed signal"),
+        }
     }
 }

@@ -179,3 +179,48 @@ pub fn translucent_surface(p: &UiPalette) -> Hsla {
 pub fn translucent_border(p: &UiPalette) -> Hsla {
     with_alpha(p.border_subtle, 0.0)
 }
+
+/// Track the mapped output, whose logical size can change after a scale change.
+/// Remember the request so compositor constraints cannot cause a resize loop.
+#[derive(Default)]
+pub struct PopupSize(Option<gpui::Size<gpui::Pixels>>);
+
+impl PopupSize {
+    fn target(area: gpui::Size<gpui::Pixels>, preferred: (f32, f32), margins: (f32, f32)) -> gpui::Size<gpui::Pixels> {
+        gpui::size(
+            px(preferred.0.min((f32::from(area.width) - margins.0).max(1.))),
+            px(preferred.1.min((f32::from(area.height) - margins.1).max(1.))),
+        )
+    }
+
+    pub fn fit(
+        &mut self,
+        window: &mut gpui::Window,
+        cx: &gpui::App,
+        preferred: (f32, f32),
+        margins: (f32, f32),
+    ) {
+        let Some(display) = window.display(cx) else { return };
+        let size = Self::target(display.bounds().size, preferred, margins);
+        if self.0 != Some(size) {
+            self.0 = Some(size);
+            if window.viewport_size() != size {
+                window.resize(size);
+            }
+        }
+    }
+}
+
+#[test]
+fn layer_size_respects_margins_and_restores_preferred_bounds() {
+    for (w, h, width, height) in [
+        (640., 400., 376., 384.),
+        (320., 480., 300., 464.),
+        (1920., 1080., 376., 540.),
+    ] {
+        assert_eq!(
+            PopupSize::target(gpui::size(px(w), px(h)), (376., 540.), (20., 16.)),
+            gpui::size(px(width), px(height))
+        );
+    }
+}

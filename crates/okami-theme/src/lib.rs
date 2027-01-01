@@ -1,4 +1,4 @@
-//! Okami Suite Theme Engine — 11 temas oficiais (6 escuros + 5 claros) + suporte a temas customizados em Lua
+//! Okami Suite Theme Engine — 15 temas oficiais (13 escuros + 2 claros) + suporte a temas customizados em Lua
 //! e overrides independentes por aplicativo.
 
 use serde::{Deserialize, Serialize};
@@ -58,7 +58,7 @@ impl AppId {
             Self::Hibiki => "hibiki",
             Self::Miru => "miru",
             Self::Myaku => "myaku",
-            Self::Tana => "tana",
+            Self::Tana => "Tana",
             Self::Fumi => "fumi",
         }
     }
@@ -174,302 +174,209 @@ impl ThemeSpec {
     }
 }
 
-/// Os 11 temas oficiais da suíte Okami: 5 Escuros + 5 Claros.
+/// Paletas nativas. Os temas pessoais são carregados separadamente pelo Lua.
 pub fn builtin_themes() -> Vec<ThemeSpec> {
-    vec![
-        // =====================================================================
-        // 5 TEMAS ESCUROS
-        // =====================================================================
-        ThemeSpec {
-            id: "acid".into(),
-            name: "Ácido".into(),
-            subtitle: "Obsidian + limão elétrico".into(),
-            polarity: ThemePolarity::Dark,
-            rail: 0x0b0d0e,
-            bg: 0x121517,
-            surface: 0x181c1f,
-            surface_alt: 0x1e2327,
-            selected: 0x263314,
-            hover: 0x22282c,
-            border: 0x3b4540,
-            border_subtle: 0x252c30,
-            text: 0xf2f4ee,
-            text_muted: 0x9aa69e,
-            accent: 0xa6ff00,
-            accent_fg: 0x0d1208,
-            bar_track: 0x252c30,
-            bar_fill: 0xa6ff00,
-            danger: 0xff6b6b,
-            danger_bg: 0x36191a,
-            ok: 0xa6ff00,
-            warn: 0xffc857,
-            radius: 8.0,
-            card_radius: 12.0,
-        },
-        ThemeSpec {
-            id: "riot".into(),
-            name: "Riot".into(),
-            subtitle: "Preto e vermelho intenso".into(),
-            polarity: ThemePolarity::Dark,
-            rail: 0x090708,
-            bg: 0x100b0d,
-            surface: 0x151012,
-            surface_alt: 0x211419,
-            selected: 0x521321,
-            hover: 0x34161e,
-            border: 0x60333b,
-            border_subtle: 0x332027,
-            text: 0xfff4f5,
-            text_muted: 0xbdaaaf,
-            accent: 0xff1838,
-            accent_fg: 0x090708,
-            bar_track: 0x332027,
-            bar_fill: 0xff1838,
-            danger: 0xff6b6b,
-            danger_bg: 0x36191a,
-            ok: 0xff1838,
-            warn: 0xffc857,
-            radius: 8.0,
-            card_radius: 12.0,
-        },
-        ThemeSpec {
-            id: "signal".into(),
-            name: "Sinal".into(),
-            subtitle: "Grafite industrial + laranja".into(),
-            polarity: ThemePolarity::Dark,
-            rail: 0x0e0f11,
-            bg: 0x15171a,
-            surface: 0x1c1f23,
-            surface_alt: 0x23272c,
-            selected: 0x3d2117,
-            hover: 0x272b31,
-            border: 0x484d56,
-            border_subtle: 0x2b3037,
-            text: 0xf4f2ee,
-            text_muted: 0xa6a39d,
-            accent: 0xff6029,
-            accent_fg: 0x140a06,
-            bar_track: 0x2b3037,
-            bar_fill: 0xff6029,
-            danger: 0xff6e6e,
-            danger_bg: 0x3b1a18,
-            ok: 0x8cd97c,
-            warn: 0xffb74d,
-            radius: 8.0,
-            card_radius: 12.0,
-        },
-        ThemeSpec {
-            id: "memory".into(),
-            name: "Memória".into(),
-            subtitle: "Invertido · roxo profundo sóbrio".into(),
-            polarity: ThemePolarity::Dark,
-            rail: 0x0f0d14,
-            bg: 0x16131f,
-            surface: 0x1e1a2a,
-            surface_alt: 0x252035,
-            selected: 0x32264b,
-            hover: 0x2a243b,
-            border: 0x4c3f6b,
-            border_subtle: 0x2d263f,
-            text: 0xedeaf4,
-            text_muted: 0xa39bb6,
-            accent: 0x7e52b8,
-            accent_fg: 0xf8f5ff,
-            bar_track: 0x2d263f,
-            bar_fill: 0x7e52b8,
-            danger: 0xe57385,
-            danger_bg: 0x381b24,
-            ok: 0x84c99b,
-            warn: 0xdcb46c,
-            radius: 8.0,
-            card_radius: 12.0,
-        },
-        ThemeSpec {
-            id: "noctalia".into(),
-            name: "Noctalia".into(),
-            subtitle: "Meia-noite + índigo gelo".into(),
-            polarity: ThemePolarity::Dark,
-            rail: 0x0d1018,
-            bg: 0x141926,
-            surface: 0x1b2233,
-            surface_alt: 0x222b40,
-            selected: 0x233457,
-            hover: 0x252f47,
-            border: 0x3f4e73,
-            border_subtle: 0x263049,
-            text: 0xe6ecf8,
-            text_muted: 0x93a0be,
-            accent: 0x7aa2f7,
-            accent_fg: 0x0c1322,
-            bar_track: 0x263049,
-            bar_fill: 0x7aa2f7,
-            danger: 0xf7768e,
-            danger_bg: 0x381b26,
-            ok: 0x9ece6a,
-            warn: 0xe0af68,
-            radius: 9.0,
-            card_radius: 12.0,
-        },
-        ThemeSpec {
-            id: "everforest".into(),
-            name: "Everforest".into(),
-            subtitle: "Musgo escuro + verde sálvia".into(),
-            polarity: ThemePolarity::Dark,
-            rail: 0x21272b,
-            bg: 0x2b3339,
-            surface: 0x323c41,
-            surface_alt: 0x3a454a,
-            selected: 0x3c4c3c,
-            hover: 0x3e4a4f,
-            border: 0x56635f,
-            border_subtle: 0x414d52,
-            text: 0xd3c6aa,
-            text_muted: 0x9da9a0,
-            accent: 0xa7c080,
-            accent_fg: 0x1e2520,
-            bar_track: 0x414d52,
-            bar_fill: 0xa7c080,
-            danger: 0xe67e80,
-            danger_bg: 0x472c2e,
-            ok: 0xa7c080,
-            warn: 0xdbbc7f,
-            radius: 8.0,
-            card_radius: 12.0,
-        },
-        // =====================================================================
-        // 5 TEMAS CLAROS
-        // =====================================================================
-        ThemeSpec {
-            id: "manga".into(),
-            name: "Mangá".into(),
-            subtitle: "Papel puro + tinta nanquim original".into(),
-            polarity: ThemePolarity::Light,
-            rail: 0xf0f0f0,
-            bg: 0xffffff,
-            surface: 0xf7f7f7,
-            surface_alt: 0xf3f3f3,
-            selected: 0xe6e6e6,
-            hover: 0xeeeeee,
-            border: 0x262626,
-            border_subtle: 0xd8d8d8,
-            text: 0x141414,
-            text_muted: 0x666666,
-            accent: 0x141414,
-            accent_fg: 0xffffff,
-            bar_track: 0xe5e5e5,
-            bar_fill: 0x141414,
-            danger: 0x9e2222,
-            danger_bg: 0xfff0f0,
-            ok: 0x1f5c3a,
-            warn: 0x8a5a00,
-            radius: 6.0,
-            card_radius: 10.0,
-        },
-        ThemeSpec {
-            id: "jornal".into(),
-            name: "Jornal".into(),
-            subtitle: "Papel-jornal 60-30-10 + tinta carmim".into(),
-            polarity: ThemePolarity::Light,
-            rail: 0xe5decb,
-            bg: 0xf4efe2,
-            surface: 0xebe4d3,
-            surface_alt: 0xe2dac6,
-            selected: 0xe5d3cb,
-            hover: 0xe6decb,
-            border: 0x3b362e,
-            border_subtle: 0xcfc6b2,
-            text: 0x1d1b18,
-            text_muted: 0x635d52,
-            accent: 0x9e2a2b,
-            accent_fg: 0xfbf7ee,
-            bar_track: 0xd6cebc,
-            bar_fill: 0x9e2a2b,
-            danger: 0x9e2a2b,
-            danger_bg: 0xf5e0dc,
-            ok: 0x2f5d44,
-            warn: 0x8f5d14,
-            radius: 6.0,
-            card_radius: 10.0,
-        },
-        ThemeSpec {
-            id: "ardia".into(),
-            name: "Ardia Mist".into(),
-            subtitle: "Rail névoa + cartão branco puro".into(),
-            polarity: ThemePolarity::Light,
-            rail: 0xe6eaf3,
-            bg: 0xffffff,
-            surface: 0xf4f6fb,
-            surface_alt: 0xedf0f8,
-            selected: 0xe0e5fb,
-            hover: 0xeef1fa,
-            border: 0x9aa5c4,
-            border_subtle: 0xd6dce9,
-            text: 0x1b202b,
-            text_muted: 0x626c82,
-            accent: 0x5465e8,
-            accent_fg: 0xffffff,
-            bar_track: 0xe2e7f2,
-            bar_fill: 0x5465e8,
-            danger: 0xc93545,
-            danger_bg: 0xfdecee,
-            ok: 0x1d7a52,
-            warn: 0xa6630a,
-            radius: 9.0,
-            card_radius: 12.0,
-        },
-        ThemeSpec {
-            id: "bamboo".into(),
-            name: "Bambu".into(),
-            subtitle: "Papel orgânico + verde bambu".into(),
-            polarity: ThemePolarity::Light,
-            rail: 0xe7e1cf,
-            bg: 0xf7f4ea,
-            surface: 0xeee9da,
-            surface_alt: 0xe6e0ce,
-            selected: 0xdbe6d2,
-            hover: 0xeae5d5,
-            border: 0x8a917d,
-            border_subtle: 0xd4cdb8,
-            text: 0x252a21,
-            text_muted: 0x656c5e,
-            accent: 0x4e7a42,
-            accent_fg: 0xfafbf7,
-            bar_track: 0xdad4c0,
-            bar_fill: 0x4e7a42,
-            danger: 0xb03a3a,
-            danger_bg: 0xf6e2e0,
-            ok: 0x3b7438,
-            warn: 0x996615,
-            radius: 8.0,
-            card_radius: 12.0,
-        },
-        ThemeSpec {
-            id: "rose_dawn".into(),
-            name: "Rosé Dawn".into(),
-            subtitle: "Pergaminho rosado + rosa seco".into(),
-            polarity: ThemePolarity::Light,
-            rail: 0xf0e6de,
-            bg: 0xfaf4ed,
-            surface: 0xf2e9e1,
-            surface_alt: 0xebe0d7,
-            selected: 0xefdbe0,
-            hover: 0xeee4db,
-            border: 0xa89aa8,
-            border_subtle: 0xdfd3c8,
-            text: 0x3c3754,
-            text_muted: 0x76708f,
-            accent: 0xb4637a,
-            accent_fg: 0xfdf9f6,
-            bar_track: 0xe2d6cb,
-            bar_fill: 0xb4637a,
-            danger: 0xb43b57,
-            danger_bg: 0xf8e2e7,
-            ok: 0x286983,
-            warn: 0xb56d1f,
-            radius: 9.0,
-            card_radius: 12.0,
-        },
+    use ThemePolarity::*;
+    fn mix(a: u32, b: u32, n: u32) -> u32 {
+        [0u32, 8, 16]
+            .into_iter()
+            .map(|shift| {
+                ((((a >> shift) & 255) * (100 - n) + ((b >> shift) & 255) * n) / 100) << shift
+            })
+            .sum()
+    }
+    [
+        (
+            "acid",
+            "ACID",
+            Dark,
+            [
+                0x101311, 0x181d19, 0x222a23, 0x272d1b, 0xe9eedb, 0xadbca8, 0xb9fa46, 0x131a02,
+                0xff6b5e, 0x9ece6a,
+            ],
+        ),
+        (
+            "riot",
+            "Riot",
+            Dark,
+            [
+                0x150e12, 0x21161b, 0x302127, 0x382020, 0xf3e7e7, 0xc19da4, 0xff655c, 0x1c0503,
+                0xffb340, 0x9ece6a,
+            ],
+        ),
+        (
+            "catppuccin",
+            "Catppuccin Mocha",
+            Dark,
+            [
+                0x1e1e2e, 0x24243a, 0x313244, 0x3a3a52, 0xcdd6f4, 0xa6adc8, 0xcba6f7, 0x1e1e2e,
+                0xf38ba8, 0xa6e3a1,
+            ],
+        ),
+        (
+            "gruvbox",
+            "Gruvbox",
+            Dark,
+            [
+                0x282828, 0x32302f, 0x3c3836, 0x504945, 0xebdbb2, 0xc5b8a7, 0xfabd2f, 0x282828,
+                0xfc9185, 0xb8bb26,
+            ],
+        ),
+        (
+            "nord",
+            "Nord",
+            Dark,
+            [
+                0x2e3440, 0x3b4252, 0x434c5e, 0x4c566a, 0xeceff4, 0xced4e1, 0xb9dae3, 0x2e3440,
+                0xe6c2c6, 0xb1c89e,
+            ],
+        ),
+        (
+            "dracula",
+            "Dracula",
+            Dark,
+            [
+                0x282a36, 0x313342, 0x3a3d52, 0x44475a, 0xf8f8f2, 0xb6bbd4, 0xcdaefa, 0x282a36,
+                0xff9595, 0x50fa7b,
+            ],
+        ),
+        (
+            "tokyonight",
+            "Tokyo Night",
+            Dark,
+            [
+                0x1a1b26, 0x212436, 0x292e42, 0x343a55, 0xc0caf5, 0x9aa5ce, 0x7fa5f7, 0x1a1b26,
+                0xf7768e, 0x9ece6a,
+            ],
+        ),
+        (
+            "rosepine",
+            "Rosé Pine",
+            Dark,
+            [
+                0x191724, 0x1f1d2e, 0x26233a, 0x403d52, 0xe0def4, 0xa7a4bb, 0xebbcba, 0x191724,
+                0xeb6f92, 0x9ccfd8,
+            ],
+        ),
+        (
+            "onedark",
+            "One Dark",
+            Dark,
+            [
+                0x282c34, 0x2f333d, 0x3a3f4b, 0x454c5c, 0xd7dae0, 0xb3bbc7, 0x83c0f2, 0x282c34,
+                0xea9da3, 0x98c379,
+            ],
+        ),
+        (
+            "solarized",
+            "Solarized Light",
+            Light,
+            [
+                0xfdf6e3, 0xf4ecd8, 0xeee8d5, 0xd8cfb4, 0x073642, 0x4a5c62, 0x0e5d8e, 0xfdf6e3,
+                0xad2725, 0x5a6800,
+            ],
+        ),
+        (
+            "kanagawa",
+            "Kanagawa",
+            Dark,
+            [
+                0x1f1f28, 0x2a2a37, 0x363646, 0x54546d, 0xdcd7ba, 0xb0b0a7, 0xffa066, 0x1f1f28,
+                0xea8c96, 0x98bb6c,
+            ],
+        ),
+        (
+            "nightfox",
+            "Nightfox",
+            Dark,
+            [
+                0x192330, 0x212e3f, 0x29394f, 0x39506d, 0xcdcecf, 0xa9b4c6, 0x63cdcf, 0x192330,
+                0xde95a7, 0x81b29a,
+            ],
+        ),
+        (
+            "ayu",
+            "Ayu Dark",
+            Dark,
+            [
+                0x0b0e14, 0x131721, 0x1c212e, 0x2d3343, 0xbfbdb6, 0x989ea5, 0xffb454, 0x0b0e14,
+                0xf07178, 0xaad94c,
+            ],
+        ),
+        (
+            "githubdark",
+            "GitHub Dark",
+            Dark,
+            [
+                0x0d1117, 0x161b22, 0x21262d, 0x30363d, 0xe6edf3, 0x939ba4, 0x58a6ff, 0x0d1117,
+                0xf85d55, 0x3fb950,
+            ],
+        ),
+        (
+            "latte",
+            "Catppuccin Latte",
+            Light,
+            [
+                0xeff1f5, 0xe6e9ef, 0xdce0e8, 0xbcc0cc, 0x4c4f69, 0x525569, 0x6c2cc8, 0xeff1f5,
+                0xae0c2f, 0x2c6e1d,
+            ],
+        ),
     ]
+    .into_iter()
+    .map(
+        |(
+            id,
+            name,
+            polarity,
+            [
+                bg,
+                surface,
+                surface_alt,
+                border,
+                text,
+                text_muted,
+                accent,
+                accent_fg,
+                danger,
+                ok,
+            ],
+        )| {
+            let light = polarity == Light;
+            ThemeSpec {
+                id: id.into(),
+                name: name.into(),
+                subtitle: match id {
+                    "acid" => "Grafite e lima",
+                    "riot" => "Vinho e coral",
+                    _ if light => "Comunidade · claro",
+                    _ => "Comunidade · escuro",
+                }
+                .into(),
+                polarity,
+                rail: mix(bg, 0, 5),
+                bg,
+                surface,
+                surface_alt,
+                selected: mix(surface, accent, 18),
+                hover: mix(surface, text, 8),
+                border,
+                border_subtle: mix(surface, border, 65),
+                text,
+                text_muted,
+                accent,
+                accent_fg,
+                bar_track: surface_alt,
+                bar_fill: accent,
+                danger,
+                danger_bg: mix(surface, danger, 15),
+                ok,
+                warn: if light { 0x935800 } else { 0xffc875 },
+                radius: 7.,
+                card_radius: 10.,
+            }
+        },
+    )
+    .collect()
 }
 
 /// Estado resolvido de temas: tema global + overrides independentes por app + temas customizados em Lua.
@@ -506,17 +413,25 @@ impl ThemeRegistry {
     }
 
     pub fn find(&self, id: &str) -> Option<ThemeSpec> {
-        let normalized = normalize_legacy_id(id);
+        let normalized = self.canonical(id);
         self.all_themes()
             .into_iter()
             .find(|t| t.id.eq_ignore_ascii_case(normalized))
     }
 
+    pub fn canonical<'a>(&self, id: &'a str) -> &'a str {
+        if self.custom.iter().any(|t| t.id.eq_ignore_ascii_case(id)) {
+            id
+        } else {
+            normalize_legacy_id(id)
+        }
+    }
+
     pub fn theme_id_for(&self, app: AppId) -> &str {
         self.overrides
             .get(app.key())
-            .map(|s| normalize_legacy_id(s))
-            .unwrap_or_else(|| normalize_legacy_id(&self.global))
+            .map(|s| self.canonical(s))
+            .unwrap_or_else(|| self.canonical(&self.global))
     }
 
     pub fn has_override(&self, app: AppId) -> bool {
@@ -534,8 +449,12 @@ impl ThemeRegistry {
 /// Mapeia IDs legados da era Manga para os IDs da suíte Okami.
 pub fn normalize_legacy_id(id: &str) -> &str {
     match id.trim() {
-        "purge" => "memory",
-        "cafe" => "everforest",
+        "purge" | "memory" => "catppuccin",
+        "signal" => "githubdark",
+        "noctalia" => "tokyonight",
+        "cafe" | "everforest" => "gruvbox",
+        "manga" | "jornal" | "bamboo" => "solarized",
+        "ardia" | "rose_dawn" => "latte",
         other if other.is_empty() => "acid",
         other => other,
     }
@@ -548,14 +467,16 @@ mod tests {
     #[test]
     fn builtin_theme_counts() {
         let themes = builtin_themes();
-        assert_eq!(themes.len(), 11);
-        let dark = themes.iter().filter(|t| t.polarity == ThemePolarity::Dark).count();
-        let light = themes.iter().filter(|t| t.polarity == ThemePolarity::Light).count();
-        assert_eq!(dark, 6);
-        assert_eq!(light, 5);
-        assert!(themes.iter().any(|t| t.id == "jornal"));
-        assert!(themes.iter().any(|t| t.id == "manga"));
-        assert!(themes.iter().any(|t| t.id == "memory" && t.is_dark()));
+        assert_eq!(themes.len(), 15);
+        assert_eq!(
+            themes
+                .iter()
+                .map(|t| &t.id)
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            15
+        );
+        assert_eq!(themes.iter().filter(|t| t.is_dark()).count(), 13);
     }
 
     #[test]
@@ -564,14 +485,79 @@ mod tests {
         reg.global = "acid".into();
         reg.overrides.insert("tana".into(), "jornal".into());
         reg.overrides.insert("obi".into(), "noctalia".into());
-        assert_eq!(reg.resolve_for(AppId::Tana).id, "jornal");
-        assert_eq!(reg.resolve_for(AppId::Obi).id, "noctalia");
+        assert_eq!(reg.resolve_for(AppId::Tana).id, "solarized");
+        assert_eq!(reg.resolve_for(AppId::Obi).id, "tokyonight");
         assert_eq!(reg.resolve_for(AppId::Mado).id, "acid");
     }
 
     #[test]
     fn legacy_ids_map_cleanly() {
-        assert_eq!(normalize_legacy_id("purge"), "memory");
-        assert_eq!(normalize_legacy_id("manga"), "manga");
+        assert_eq!(normalize_legacy_id("purge"), "catppuccin");
+        assert_eq!(normalize_legacy_id("manga"), "solarized");
+    }
+}
+
+#[cfg(test)]
+mod catalog_checks {
+    use super::*;
+    fn luminance(rgb: u32) -> f64 {
+        let channel = |shift: u32| {
+            let v = ((rgb >> shift) & 255) as f64 / 255.;
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+    #[test]
+    fn catalog_contrast_and_resolution() {
+        for t in builtin_themes() {
+            let reg = ThemeRegistry {
+                global: t.id.clone(),
+                ..Default::default()
+            };
+            for app in AppId::ALL {
+                assert_eq!(reg.resolve_for(app).id, t.id);
+            }
+            for (a, b) in [
+                (t.text, t.bg),
+                (t.text, t.surface),
+                (t.text, t.surface_alt),
+                (t.text_muted, t.surface),
+                (t.text_muted, t.surface_alt),
+                (t.accent, t.surface),
+                (t.accent_fg, t.accent),
+                (t.text, t.selected),
+                (t.text, t.hover),
+                (t.text_muted, t.bg),
+                (t.text_muted, t.hover),
+                (t.text_muted, t.selected),
+                (t.accent, t.bg),
+                (t.accent, t.hover),
+                (t.accent, t.surface_alt),
+                (t.accent, t.selected),
+                (t.danger, t.danger_bg),
+                (t.danger, t.surface),
+                (t.danger, t.surface_alt),
+                (t.ok, t.surface),
+                (t.ok, t.surface_alt),
+                (t.warn, t.surface),
+            ] {
+                let (x, y) = (luminance(a), luminance(b));
+                let ratio = (x.max(y) + 0.05) / (x.min(y) + 0.05);
+                assert!(ratio >= 4.5, "{} {a:x}/{b:x} {ratio}", t.id);
+            }
+        }
+    }
+    #[test]
+    fn personal_palette_precedes_migration() {
+        let mut reg = ThemeRegistry::default();
+        let mut custom = builtin_themes().remove(0);
+        custom.id = "jornal".into();
+        reg.custom.push(custom);
+        reg.global = "jornal".into();
+        assert_eq!(reg.resolve_for(AppId::Tana).id, "jornal");
     }
 }

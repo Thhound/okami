@@ -13,8 +13,7 @@ use gpui_platform::application;
 use image::RgbaImage;
 use okami_theme::AppId;
 use okami_ui::{
-    UiPalette, app_brand_badge, translucent_bg, translucent_border,
-    translucent_surface, with_alpha,
+    UiPalette, app_brand_badge, translucent_bg, translucent_border, translucent_surface, with_alpha,
 };
 
 use crate::canvas_ops::{
@@ -35,7 +34,7 @@ const OUTER_BORDER_PX: f32 = 1.0;
 const RAIL_PAD_PX: f32 = 8.0;
 const STACK_GAP_PX: f32 = 6.0;
 const CARD_BORDER_PX: f32 = 1.0;
-const TOP_BAR_H: f32 = 40.0;
+const TOP_BAR_H: f32 = 80.0;
 const ANN_BAR_H: f32 = 40.0;
 const STATUS_BAR_H: f32 = 28.0;
 
@@ -167,6 +166,8 @@ struct MiruView {
 
     siblings: Vec<PathBuf>,
     current_idx: usize,
+    neighbor_cache: crate::canvas_ops::NeighborCache,
+    decode_task: Option<gpui::Task<()>>,
     current_path: Option<PathBuf>,
     file_size: u64,
     load_error: Option<String>,
@@ -201,6 +202,7 @@ impl MiruView {
     fn new(
         initial_path: Option<PathBuf>,
         annotate_start: bool,
+        screenshot_mode: bool,
         settings: MiruSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -236,12 +238,14 @@ impl MiruView {
             focus_handle,
             palette,
             theme_sig,
-            screenshot_mode: annotate_start,
+            screenshot_mode,
             settings,
             settings_open: false,
             capturing: false,
             siblings: Vec::new(),
             current_idx: 0,
+            neighbor_cache: crate::canvas_ops::NeighborCache::default(),
+            decode_task: None,
             current_path: None,
             file_size: 0,
             load_error: None,
@@ -276,7 +280,7 @@ impl MiruView {
             view.open_path(&p, window, cx);
         }
 
-        if annotate_start && view.base_rgba.is_some() {
+        if screenshot_mode && view.base_rgba.is_some() {
             view.set_toast(
                 "Print pronto · desenhe e aperte Enter para copiar e fechar",
                 false,
@@ -295,11 +299,7 @@ impl MiruView {
         }
     }
 
-    fn update_settings(
-        &mut self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut MiruSettings),
-    ) {
+    fn update_settings(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut MiruSettings)) {
         f(&mut self.settings);
         self.settings.normalize();
         if let Err(e) = self.settings.save() {
@@ -317,12 +317,7 @@ impl MiruView {
         }
     }
 
-    fn trigger_capture(
-        &mut self,
-        mode: CaptureMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn trigger_capture(&mut self, mode: CaptureMode, window: &mut Window, cx: &mut Context<Self>) {
         if self.capturing {
             return;
         }
@@ -432,6 +427,7 @@ impl MiruView {
 
     fn load_current_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_trash_confirm();
+        self.neighbor_cache.retain_window(&self.siblings, self.current_idx);
         self.current_path = Some(path.clone());
         self.rotation_90 = 0;
         self.annotations.clear();
@@ -449,21 +445,45 @@ impl MiruView {
             .unwrap_or_else(|| "miru".into());
         window.set_window_title(&format!("miru — {fname}"));
 
-        match load_rgba_image(&path) {
-            Ok((rgba, sz)) => {
-                self.file_size = sz;
-                self.load_error = None;
-                self.base_rgba = Some(rgba);
-                self.rebake_image(window);
-            }
-            Err(e) => {
-                self.file_size = 0;
-                self.base_rgba = None;
-                self.baked_rgba = None;
-                self.set_render_image(None, window);
-                self.load_error = Some(e);
-            }
+        if let Some((cached_rgba, cached_sz)) = self.neighbor_cache.get(&path).cloned() {
+            self.decode_task = None;
+            self.file_size = cached_sz;
+            self.load_error = None;
+            self.base_rgba = Some(cached_rgba);
+            self.rebake_image(window);
+            cx.notify();
+            return;
         }
+
+        self.file_size = 0;
+        self.base_rgba = None;
+        self.baked_rgba = None;
+        self.set_render_image(None, window);
+        self.load_error = Some("Carregando imagem…".into());
+        let load_path = path.clone();
+        // Replacing the foreground task drops the previous result, including A → B → A.
+        self.decode_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let result = cx.background_executor().spawn(async move {
+                static DECODE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = DECODE.lock().unwrap_or_else(|e| e.into_inner());
+                load_rgba_image(&load_path)
+            }).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.current_path.is_none() { return; }
+                match result {
+                    Ok((rgba, sz)) => {
+                        view.file_size = sz;
+                        view.load_error = None;
+                        view.neighbor_cache.insert(path.clone(), rgba.clone(), sz);
+                        view.neighbor_cache.retain_window(&view.siblings, view.current_idx);
+                        view.base_rgba = Some(rgba);
+                        view.rebake_image(window);
+                    }
+                    Err(e) => view.load_error = Some(e),
+                }
+                cx.notify();
+            });
+        }));
         cx.notify();
     }
 
@@ -538,10 +558,7 @@ impl MiruView {
         let (iw, ih) = self.image_dims()?;
         let img_x = (wx - (layout.vp_x + layout.rel_x)) / layout.scale;
         let img_y = (wy - (layout.vp_y + layout.rel_y)) / layout.scale;
-        Some((
-            img_x.clamp(0.0, iw as f32),
-            img_y.clamp(0.0, ih as f32),
-        ))
+        Some((img_x.clamp(0.0, iw as f32), img_y.clamp(0.0, ih as f32)))
     }
 
     fn effective_thickness(&self) -> f32 {
@@ -1037,8 +1054,7 @@ impl MiruView {
                     last_preview: Instant::now() - Duration::from_millis(50),
                 });
                 if tool == ToolKind::Pen {
-                    self.live_annotation =
-                        self.build_annotation(tool, ix, iy, ix, iy, &[(ix, iy)]);
+                    self.live_annotation = self.build_annotation(tool, ix, iy, ix, iy, &[(ix, iy)]);
                     self.refresh_live_preview(window);
                     cx.notify();
                 }
@@ -1107,9 +1123,7 @@ impl MiruView {
                     if tool == ToolKind::Pen {
                         let add = points
                             .last()
-                            .map(|&(lx, ly)| {
-                                (ix - lx) * (ix - lx) + (iy - ly) * (iy - ly) >= 2.25
-                            })
+                            .map(|&(lx, ly)| (ix - lx) * (ix - lx) + (iy - ly) * (iy - ly) >= 2.25)
                             .unwrap_or(true);
                         if add {
                             points.push((ix, iy));
@@ -1136,12 +1150,7 @@ impl MiruView {
         }
     }
 
-    fn handle_mouse_up(
-        &mut self,
-        ev: &MouseUpEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn handle_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let wx = f32::from(ev.position.x);
         let wy = f32::from(ev.position.y);
         self.finish_drag(Some((wx, wy)), window, cx);
@@ -1187,6 +1196,10 @@ impl MiruView {
             return;
         }
         if self.settings_open {
+            return;
+        }
+        if ctrl && key == "o" {
+            self.choose_image(window, cx);
             return;
         }
         if ctrl && key == "q" {
@@ -1251,6 +1264,77 @@ impl MiruView {
         }
     }
 
+    fn choose_image(&mut self, w: &Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Abrir imagem".into()),
+        });
+        let handle = w.window_handle();
+        cx.spawn(async move |this, cx| {
+            let path = match rx.await {
+                Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                Ok(Ok(None)) => return,
+                _ => None,
+            };
+            let _ = cx.update(|cx| {
+                handle.update(cx, |_, w, cx| {
+                    this.update(cx, |v, cx| {
+                        if let Some(file) = path.filter(|p| is_image_file(p)) {
+                            v.screenshot_mode = false;
+                            v.annotate_mode = false;
+                            v.cancel_trash_confirm();
+                            v.open_path(&file, w, cx);
+                        } else {
+                            v.set_toast("Não foi possível abrir a imagem", true, cx);
+                        }
+                        v.focus_handle.focus(w, cx);
+                    })
+                })
+            });
+        })
+        .detach();
+    }
+
+    fn action(
+        &self,
+        id: &'static str,
+        label: impl Into<String>,
+        active: bool,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        let p = self.palette;
+        div()
+            .id(id)
+            .tab_index(0)
+            .flex()
+            .items_center()
+            .justify_center()
+            .flex_shrink_0()
+            .h(px(32.))
+            .min_w(px(32.))
+            .px_2()
+            .rounded(px(p.radius))
+            .bg(if active {
+                Hsla::from(p.accent)
+            } else {
+                Hsla::from(p.surface)
+            })
+            .text_color(if active { p.accent_fg } else { p.text })
+            .text_size(px(12.))
+            .whitespace_nowrap()
+            .cursor_pointer()
+            .hover(move |s| s.bg(p.hover).text_color(p.accent))
+            .focus_visible(move |s| s.border_1().border_color(p.accent))
+            .child(label.into())
+            .on_click(cx.listener(move |v, _, w, c| {
+                v.focus_handle.focus(w, c);
+                run(v, w, c);
+                c.stop_propagation();
+            }))
+    }
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.palette;
         let fname = self
@@ -1274,444 +1358,127 @@ impl MiruView {
         let show_wall = !self.screenshot_mode;
         let confirming_trash = self.confirm_trash;
 
+        let mut title = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .w_full()
+            .child(app_brand_badge(AppId::Miru, &p))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(fname),
+            );
+        if nav_enabled {
+            title = title
+                .child(self.action("prev", "‹", false, cx, |v, w, c| v.step_sibling(-1, w, c)))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.text_muted)
+                        .child(counter),
+                )
+                .child(self.action("next", "›", false, cx, |v, w, c| v.step_sibling(1, w, c)));
+        }
+        title = title
+            .child(
+                self.action("settings", "⚙", self.settings_open, cx, |v, _, c| {
+                    v.cancel_trash_confirm();
+                    v.settings_open = !v.settings_open;
+                    c.notify();
+                }),
+            )
+            .child(self.action("close", "×", false, cx, |v, w, c| v.close_window(w, c)));
+        let mut tools = div()
+            .id("miru-actions")
+            .w_full()
+            .overflow_x_scroll()
+            .flex()
+            .items_center()
+            .gap_1()
+            .py_1()
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .child(self.action("open", "Abrir imagem", false, cx, |v, w, c| {
+                v.choose_image(w, c)
+            }))
+            .child(self.action("full", "󰹑 Tela", false, cx, |v, w, c| {
+                v.trigger_capture(CaptureMode::Full, w, c)
+            }))
+            .child(self.action("region", "󰩭 Seleção", false, cx, |v, w, c| {
+                v.trigger_capture(CaptureMode::Region, w, c)
+            }));
+        if has_img {
+            tools = tools
+                .child(div().flex_1())
+                .child(self.action("out", "−", false, cx, |v, w, c| v.zoom_by(1. / 1.2, w, c)))
+                .child(
+                    self.action("fit", format!("{zoom_pct}%"), false, cx, |v, w, c| {
+                        v.toggle_zoom_smart(w, c)
+                    }),
+                )
+                .child(self.action("in", "+", false, cx, |v, w, c| v.zoom_by(1.2, w, c)))
+                .child(div().flex_1())
+                .child(self.action("rotate", "󰑖 Girar", false, cx, Self::rotate_90))
+                .child(self.action(
+                    "annotate",
+                    if self.annotate_mode {
+                        "✓ Anotando"
+                    } else {
+                        "󰏫 Anotar"
+                    },
+                    self.annotate_mode,
+                    cx,
+                    |v, _, c| v.toggle_annotate(c),
+                ))
+                .child(self.action("copy", "Copiar", false, cx, |v, _, c| {
+                    v.copy_current_to_clipboard(c);
+                }))
+                .child(self.action(
+                    "save",
+                    if self.screenshot_mode {
+                        "Salvar"
+                    } else {
+                        "Salvar cópia"
+                    },
+                    true,
+                    cx,
+                    |v, _, c| {
+                        v.save_current(true, c);
+                    },
+                ));
+            if show_wall {
+                tools = tools.child(self.action("wall", "Fundo", false, cx, |v, _, c| {
+                    v.set_wallpaper_action(c)
+                }));
+            }
+            tools = tools.child(self.action(
+                "trash",
+                if confirming_trash {
+                    "Confirmar exclusão"
+                } else {
+                    "󰆴"
+                },
+                false,
+                cx,
+                Self::request_or_confirm_trash,
+            ));
+        }
         div()
             .h(px(TOP_BAR_H))
             .w_full()
             .flex_shrink_0()
-            .px(px(4.0))
             .flex()
-            .flex_row()
-            .items_center()
+            .flex_col()
             .justify_between()
-            .gap(px(8.0))
-            // Left: Okami brand badge (top-left) + nav + filename
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
-                    .min_w_0()
-                    .flex_1()
-                    .child(app_brand_badge(AppId::Miru, &p))
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(p.border_subtle).flex_shrink_0())
-                    .when(nav_enabled, |d| {
-                        d.child(
-                            div()
-                                .id("btn-prev")
-                                .flex_shrink_0()
-                                .px(px(8.0))
-                                .py(px(3.5))
-                                .rounded(px(p.radius))
-                                .bg(translucent_surface(&p))
-                                .border_1()
-                                .border_color(translucent_border(&p))
-                                .text_size(okami_ui::typeface::text_px(12.0))
-                                .text_color(p.text)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover).border_color(p.border))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.step_sibling(-1, w, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("‹"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-next")
-                                .flex_shrink_0()
-                                .px(px(8.0))
-                                .py(px(3.5))
-                                .rounded(px(p.radius))
-                                .bg(translucent_surface(&p))
-                                .border_1()
-                                .border_color(translucent_border(&p))
-                                .text_size(okami_ui::typeface::text_px(12.0))
-                                .text_color(p.text)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover).border_color(p.border))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.step_sibling(1, w, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("›"),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .whitespace_nowrap()
-                                .text_size(okami_ui::typeface::text_px(10.5))
-                                .text_color(p.text_muted)
-                                .child(counter),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_size(okami_ui::typeface::text_px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text)
-                            .child(fname),
-                    ),
-            )
-            // Center: zoom controls
-            .when(has_img, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_shrink_0()
-                        .items_center()
-                        .gap(px(3.0))
-                        .p(px(2.0))
-                        .rounded(px(p.radius))
-                        .bg(translucent_surface(&p))
-                        .border_1()
-                        .border_color(translucent_border(&p))
-                        .child(
-                            div()
-                                .id("btn-zout")
-                                .px(px(7.0))
-                                .py(px(2.5))
-                                .rounded(px((p.radius - 2.0).max(4.0)))
-                                .text_size(okami_ui::typeface::text_px(11.0))
-                                .text_color(p.text)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.zoom_by(1.0 / 1.2, w, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("−"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-zfit")
-                                .px(px(8.0))
-                                .py(px(2.5))
-                                .rounded(px((p.radius - 2.0).max(4.0)))
-                                .text_size(okami_ui::typeface::text_px(10.5))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.text)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.toggle_zoom_smart(w, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(format!("{zoom_pct}%")),
-                        )
-                        .child(
-                            div()
-                                .id("btn-zin")
-                                .px(px(7.0))
-                                .py(px(2.5))
-                                .rounded(px((p.radius - 2.0).max(4.0)))
-                                .text_size(okami_ui::typeface::text_px(11.0))
-                                .text_color(p.text)
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.zoom_by(1.2, w, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("+"),
-                        ),
-                )
-            })
-            // Right: actions (all reliable .on_click)
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_shrink_0()
-                    .items_center()
-                    .gap(px(4.0))
-                    .child(
-                        div()
-                            .id("btn-cap-full")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(p.radius))
-                            .bg(translucent_surface(&p))
-                            .border_1()
-                            .border_color(translucent_border(&p))
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .text_color(p.text)
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover).border_color(p.border))
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.focus_handle.focus(w, cx);
-                                this.trigger_capture(CaptureMode::Full, w, cx);
-                                cx.stop_propagation();
-                            }))
-                            .child("󰹑 Tela"),
-                    )
-                    .child(
-                        div()
-                            .id("btn-cap-region")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(p.radius))
-                            .bg(translucent_surface(&p))
-                            .border_1()
-                            .border_color(translucent_border(&p))
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .text_color(p.text)
-                            .whitespace_nowrap()
-                            .cursor_pointer()
-                            .hover(move |s| s.bg(p.hover).border_color(p.border))
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.focus_handle.focus(w, cx);
-                                this.trigger_capture(CaptureMode::Region, w, cx);
-                                cx.stop_propagation();
-                            }))
-                            .child("󰩭 Seleção"),
-                    )
-                    .when(has_img, |d| {
-                        let ann_on = self.annotate_mode;
-                        d.child(
-                            div()
-                                .id("btn-rot")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(p.radius))
-                                .bg(translucent_surface(&p))
-                                .border_1()
-                                .border_color(translucent_border(&p))
-                                .text_size(okami_ui::typeface::text_px(11.0))
-                                .text_color(p.text)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover).border_color(p.border))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.rotate_90(w, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("󰑖 Girar"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-ann")
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(p.radius))
-                                .bg(if ann_on {
-                                    Hsla::from(p.accent)
-                                } else {
-                                    translucent_surface(&p)
-                                })
-                                .text_color(if ann_on { p.accent_fg } else { p.text })
-                                .border_1()
-                                .border_color(if ann_on {
-                                    Hsla::from(p.accent)
-                                } else {
-                                    translucent_border(&p)
-                                })
-                                .text_size(okami_ui::typeface::text_px(11.0))
-                                .font_weight(FontWeight::BOLD)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    if ann_on {
-                                        s
-                                    } else {
-                                        s.bg(p.hover).border_color(p.border)
-                                    }
-                                })
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.toggle_annotate(cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("󰏫 Anotar"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-copy")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(p.radius))
-                                .bg(translucent_surface(&p))
-                                .border_1()
-                                .border_color(translucent_border(&p))
-                                .text_size(okami_ui::typeface::text_px(11.0))
-                                .text_color(p.text)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover).border_color(p.border))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.copy_current_to_clipboard(cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("󰆏 Copiar"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-save")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(p.radius))
-                                .bg(translucent_surface(&p))
-                                .border_1()
-                                .border_color(translucent_border(&p))
-                                .text_size(okami_ui::typeface::text_px(11.0))
-                                .text_color(p.text)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(p.hover).border_color(p.border))
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.save_current(true, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child("󰆓 Salvar"),
-                        )
-                        .when(show_wall, |d2| {
-                            d2.child(
-                                div()
-                                    .id("btn-wall")
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .rounded(px(p.radius))
-                                    .bg(translucent_surface(&p))
-                                    .border_1()
-                                    .border_color(translucent_border(&p))
-                                    .text_size(okami_ui::typeface::text_px(11.0))
-                                    .text_color(p.text)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(p.hover).border_color(p.border))
-                                    .on_click(cx.listener(|this, _, w, cx| {
-                                        this.focus_handle.focus(w, cx);
-                                        this.set_wallpaper_action(cx);
-                                        cx.stop_propagation();
-                                    }))
-                                    .child("󰸉 Fundo"),
-                            )
-                        })
-                        .child(
-                            div()
-                                .id("btn-trash")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(p.radius))
-                                .bg(if confirming_trash {
-                                    Hsla::from(p.danger)
-                                } else {
-                                    translucent_surface(&p)
-                                })
-                                .border_1()
-                                .border_color(if confirming_trash {
-                                    Hsla::from(p.danger)
-                                } else {
-                                    translucent_border(&p)
-                                })
-                                .text_color(if confirming_trash {
-                                    p.accent_fg
-                                } else {
-                                    p.danger
-                                })
-                                .text_size(okami_ui::typeface::text_px(11.0))
-                                .font_weight(if confirming_trash {
-                                    FontWeight::BOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .hover(move |s| {
-                                    if confirming_trash {
-                                        s
-                                    } else {
-                                        s.bg(p.danger_bg).border_color(p.danger)
-                                    }
-                                })
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    this.focus_handle.focus(w, cx);
-                                    this.request_or_confirm_trash(w, cx);
-                                    cx.stop_propagation();
-                                }))
-                                .child(if confirming_trash {
-                                    "󰩺 Confirmar?"
-                                } else {
-                                    "󰩺"
-                                }),
-                        )
-                    })
-                    .child({
-                        let cfg_open = self.settings_open;
-                        div()
-                            .id("btn-settings")
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(p.radius))
-                            .bg(if cfg_open {
-                                Hsla::from(p.accent)
-                            } else {
-                                translucent_surface(&p)
-                            })
-                            .border_1()
-                            .border_color(if cfg_open {
-                                Hsla::from(p.accent)
-                            } else {
-                                translucent_border(&p)
-                            })
-                            .text_size(okami_ui::typeface::text_px(12.0))
-                            .text_color(if cfg_open { p.accent_fg } else { p.text })
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                if cfg_open {
-                                    s
-                                } else {
-                                    s.bg(p.hover).border_color(p.border)
-                                }
-                            })
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.focus_handle.focus(w, cx);
-                                this.cancel_trash_confirm();
-                                this.settings_open = !this.settings_open;
-                                cx.notify();
-                                cx.stop_propagation();
-                            }))
-                            .child("⚙")
-                    })
-                    .child(
-                        div()
-                            .id("btn-close")
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded(px(p.radius))
-                            .bg(translucent_surface(&p))
-                            .border_1()
-                            .border_color(translucent_border(&p))
-                            .text_size(okami_ui::typeface::text_px(12.0))
-                            .text_color(p.text_muted)
-                            .cursor_pointer()
-                            .hover(move |s| {
-                                s.bg(p.danger_bg).border_color(p.danger).text_color(p.danger)
-                            })
-                            .on_click(cx.listener(|this, _, w, cx| {
-                                this.close_window(w, cx);
-                                cx.stop_propagation();
-                            }))
-                            .child("✕"),
-                    ),
-            )
+            .px_1()
+            .child(title)
+            .child(tools)
     }
-
     fn render_annotate_bar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.palette;
         let ctrl_r = (p.radius - 1.0).max(4.0);
@@ -1739,6 +1506,8 @@ impl MiruView {
         };
 
         div()
+            .id("annotation-tools")
+            .overflow_x_scroll()
             .h(px(ANN_BAR_H))
             .w_full()
             .flex_shrink_0()
@@ -2009,8 +1778,7 @@ impl MiruView {
             })
             .when(self.render_img.is_none(), |d| {
                 let msg = err.unwrap_or_else(|| {
-                    "Nenhuma imagem aberta. Abra uma imagem pelo tana ou tire um print com Print."
-                        .into()
+                    "Ctrl+O para abrir uma imagem ou escolha Tela ou Seleção.".into()
                 });
                 d.flex().items_center().justify_center().child(
                     div()
@@ -2029,7 +1797,7 @@ impl MiruView {
                                 .text_size(okami_ui::typeface::text_px(13.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(p.text)
-                                .child("miru · Visualizador & Anotador"),
+                                .child("Miru · Imagens e capturas"),
                         )
                         .child(
                             div()
@@ -2073,11 +1841,7 @@ impl MiruView {
         };
 
         let right_text = if let Some((msg, is_err)) = &self.toast {
-            (
-                msg.clone(),
-                if *is_err { p.danger } else { p.accent },
-                true,
-            )
+            (msg.clone(), if *is_err { p.danger } else { p.accent }, true)
         } else if self.annotate_mode {
             (
                 "1-4 ferramentas · Ctrl+Z/Y desfazer/refazer · Enter copiar+fechar · Esc sair"
@@ -2397,57 +2161,62 @@ impl MiruView {
                                             .flex_row()
                                             .flex_wrap()
                                             .gap(px(4.0))
-                                            .children(SAVE_DIR_PRESETS.into_iter().enumerate().map(
-                                                |(i, preset)| {
-                                                    let active = cur_dir == preset;
-                                                    let short = preset
-                                                        .strip_prefix("~/")
-                                                        .unwrap_or(preset);
-                                                    div()
-                                                        .id(("settings-dir", i))
-                                                        .px(px(8.0))
-                                                        .py(px(3.0))
-                                                        .rounded(px(99.0))
-                                                        .bg(if active {
-                                                            Hsla::from(p.accent)
-                                                        } else {
-                                                            translucent_surface(&p)
-                                                        })
-                                                        .border_1()
-                                                        .border_color(if active {
-                                                            Hsla::from(p.accent)
-                                                        } else {
-                                                            translucent_border(&p)
-                                                        })
-                                                        .text_size(okami_ui::typeface::text_px(9.5))
-                                                        .font_weight(FontWeight::BOLD)
-                                                        .text_color(if active {
-                                                            p.accent_fg
-                                                        } else {
-                                                            p.text_muted
-                                                        })
-                                                        .cursor_pointer()
-                                                        .hover(move |s| {
-                                                            if active {
-                                                                s
+                                            .children(
+                                                SAVE_DIR_PRESETS.into_iter().enumerate().map(
+                                                    |(i, preset)| {
+                                                        let active = cur_dir == preset;
+                                                        let short = preset
+                                                            .strip_prefix("~/")
+                                                            .unwrap_or(preset);
+                                                        div()
+                                                            .id(("settings-dir", i))
+                                                            .px(px(8.0))
+                                                            .py(px(3.0))
+                                                            .rounded(px(99.0))
+                                                            .bg(if active {
+                                                                Hsla::from(p.accent)
                                                             } else {
-                                                                s.bg(p.hover)
-                                                                    .border_color(p.border)
-                                                                    .text_color(p.text)
-                                                            }
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, w, cx| {
-                                                                this.focus_handle.focus(w, cx);
-                                                                this.update_settings(cx, |s| {
-                                                                    s.save_dir = preset.to_string();
-                                                                });
-                                                                cx.stop_propagation();
-                                                            },
-                                                        ))
-                                                        .child(short)
-                                                },
-                                            )),
+                                                                translucent_surface(&p)
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                Hsla::from(p.accent)
+                                                            } else {
+                                                                translucent_border(&p)
+                                                            })
+                                                            .text_size(okami_ui::typeface::text_px(
+                                                                9.5,
+                                                            ))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(if active {
+                                                                p.accent_fg
+                                                            } else {
+                                                                p.text_muted
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                if active {
+                                                                    s
+                                                                } else {
+                                                                    s.bg(p.hover)
+                                                                        .border_color(p.border)
+                                                                        .text_color(p.text)
+                                                                }
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, w, cx| {
+                                                                    this.focus_handle.focus(w, cx);
+                                                                    this.update_settings(cx, |s| {
+                                                                        s.save_dir =
+                                                                            preset.to_string();
+                                                                    });
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            ))
+                                                            .child(short)
+                                                    },
+                                                ),
+                                            ),
                                     ),
                             )
                             // Format + Delay row
@@ -2471,70 +2240,58 @@ impl MiruView {
                                                     .text_color(p.text_muted)
                                                     .child("FORMATO"),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .gap(px(4.0))
-                                                    .children(
-                                                        FORMAT_OPTIONS.into_iter().enumerate().map(
-                                                            |(i, fmt)| {
-                                                                let active = cur_fmt == fmt;
-                                                                div()
-                                                                    .id(("settings-fmt", i))
-                                                                    .px(px(10.0))
-                                                                    .py(px(3.5))
-                                                                    .rounded(px(99.0))
-                                                                    .bg(if active {
-                                                                        Hsla::from(p.accent)
-                                                                    } else {
-                                                                        translucent_surface(&p)
-                                                                    })
-                                                                    .border_1()
-                                                                    .border_color(if active {
-                                                                        Hsla::from(p.accent)
-                                                                    } else {
-                                                                        translucent_border(&p)
-                                                                    })
-                                                                    .text_size(okami_ui::typeface::text_px(10.0))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(if active {
-                                                                        p.accent_fg
-                                                                    } else {
-                                                                        p.text_muted
-                                                                    })
-                                                                    .cursor_pointer()
-                                                                    .hover(move |s| {
-                                                                        if active {
-                                                                            s
-                                                                        } else {
-                                                                            s.bg(p.hover)
-                                                                                .border_color(
-                                                                                    p.border,
-                                                                                )
-                                                                                .text_color(p.text)
-                                                                        }
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, w, cx| {
-                                                                            this.focus_handle
-                                                                                .focus(w, cx);
-                                                                            this.update_settings(
-                                                                                cx,
-                                                                                |s| {
-                                                                                    s.format = fmt
-                                                                                        .to_string(
-                                                                                        );
-                                                                                },
-                                                                            );
-                                                                            cx.stop_propagation();
-                                                                        },
-                                                                    ))
-                                                                    .child(fmt.to_ascii_uppercase())
-                                                            },
-                                                        ),
-                                                    ),
-                                            ),
+                                            .child(div().flex().flex_row().gap(px(4.0)).children(
+                                                FORMAT_OPTIONS.into_iter().enumerate().map(
+                                                    |(i, fmt)| {
+                                                        let active = cur_fmt == fmt;
+                                                        div()
+                                                            .id(("settings-fmt", i))
+                                                            .px(px(10.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(99.0))
+                                                            .bg(if active {
+                                                                Hsla::from(p.accent)
+                                                            } else {
+                                                                translucent_surface(&p)
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                Hsla::from(p.accent)
+                                                            } else {
+                                                                translucent_border(&p)
+                                                            })
+                                                            .text_size(okami_ui::typeface::text_px(
+                                                                10.0,
+                                                            ))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(if active {
+                                                                p.accent_fg
+                                                            } else {
+                                                                p.text_muted
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                if active {
+                                                                    s
+                                                                } else {
+                                                                    s.bg(p.hover)
+                                                                        .border_color(p.border)
+                                                                        .text_color(p.text)
+                                                                }
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, w, cx| {
+                                                                    this.focus_handle.focus(w, cx);
+                                                                    this.update_settings(cx, |s| {
+                                                                        s.format = fmt.to_string();
+                                                                    });
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            ))
+                                                            .child(fmt.to_ascii_uppercase())
+                                                    },
+                                                ),
+                                            )),
                                     )
                                     .child(
                                         div()
@@ -2548,69 +2305,58 @@ impl MiruView {
                                                     .text_color(p.text_muted)
                                                     .child("ATRASO"),
                                             )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .flex_row()
-                                                    .gap(px(4.0))
-                                                    .children(
-                                                        DELAY_OPTIONS.into_iter().enumerate().map(
-                                                            |(i, secs)| {
-                                                                let active = cur_delay == secs;
-                                                                div()
-                                                                    .id(("settings-delay", i))
-                                                                    .px(px(10.0))
-                                                                    .py(px(3.5))
-                                                                    .rounded(px(99.0))
-                                                                    .bg(if active {
-                                                                        Hsla::from(p.accent)
-                                                                    } else {
-                                                                        translucent_surface(&p)
-                                                                    })
-                                                                    .border_1()
-                                                                    .border_color(if active {
-                                                                        Hsla::from(p.accent)
-                                                                    } else {
-                                                                        translucent_border(&p)
-                                                                    })
-                                                                    .text_size(okami_ui::typeface::text_px(10.0))
-                                                                    .font_weight(FontWeight::BOLD)
-                                                                    .text_color(if active {
-                                                                        p.accent_fg
-                                                                    } else {
-                                                                        p.text_muted
-                                                                    })
-                                                                    .cursor_pointer()
-                                                                    .hover(move |s| {
-                                                                        if active {
-                                                                            s
-                                                                        } else {
-                                                                            s.bg(p.hover)
-                                                                                .border_color(
-                                                                                    p.border,
-                                                                                )
-                                                                                .text_color(p.text)
-                                                                        }
-                                                                    })
-                                                                    .on_click(cx.listener(
-                                                                        move |this, _, w, cx| {
-                                                                            this.focus_handle
-                                                                                .focus(w, cx);
-                                                                            this.update_settings(
-                                                                                cx,
-                                                                                |s| {
-                                                                                    s.delay_secs =
-                                                                                        secs;
-                                                                                },
-                                                                            );
-                                                                            cx.stop_propagation();
-                                                                        },
-                                                                    ))
-                                                                    .child(format!("{secs}s"))
-                                                            },
-                                                        ),
-                                                    ),
-                                            ),
+                                            .child(div().flex().flex_row().gap(px(4.0)).children(
+                                                DELAY_OPTIONS.into_iter().enumerate().map(
+                                                    |(i, secs)| {
+                                                        let active = cur_delay == secs;
+                                                        div()
+                                                            .id(("settings-delay", i))
+                                                            .px(px(10.0))
+                                                            .py(px(3.5))
+                                                            .rounded(px(99.0))
+                                                            .bg(if active {
+                                                                Hsla::from(p.accent)
+                                                            } else {
+                                                                translucent_surface(&p)
+                                                            })
+                                                            .border_1()
+                                                            .border_color(if active {
+                                                                Hsla::from(p.accent)
+                                                            } else {
+                                                                translucent_border(&p)
+                                                            })
+                                                            .text_size(okami_ui::typeface::text_px(
+                                                                10.0,
+                                                            ))
+                                                            .font_weight(FontWeight::BOLD)
+                                                            .text_color(if active {
+                                                                p.accent_fg
+                                                            } else {
+                                                                p.text_muted
+                                                            })
+                                                            .cursor_pointer()
+                                                            .hover(move |s| {
+                                                                if active {
+                                                                    s
+                                                                } else {
+                                                                    s.bg(p.hover)
+                                                                        .border_color(p.border)
+                                                                        .text_color(p.text)
+                                                                }
+                                                            })
+                                                            .on_click(cx.listener(
+                                                                move |this, _, w, cx| {
+                                                                    this.focus_handle.focus(w, cx);
+                                                                    this.update_settings(cx, |s| {
+                                                                        s.delay_secs = secs;
+                                                                    });
+                                                                    cx.stop_propagation();
+                                                                },
+                                                            ))
+                                                            .child(format!("{secs}s"))
+                                                    },
+                                                ),
+                                            )),
                                     ),
                             )
                             // Toggles: auto_copy + include_cursor
@@ -2790,7 +2536,7 @@ impl Render for MiruView {
                 }),
             )
             .size_full()
-            .bg(rgba(0x00000000))
+            .bg(p.bg)
             .text_color(p.text)
             .font_family(p.font_family)
             .border_1()
@@ -2941,6 +2687,7 @@ pub fn run() {
     let cli = parse_cli_args(&raw_args);
     let settings = MiruSettings::load();
 
+    let captured = cli.capture_mode.is_some();
     let (annotate_start, file_arg) = if let Some(mode) = cli.capture_mode {
         match capture_screenshot(mode, &settings) {
             Ok(path) => (true, Some(path)),
@@ -2977,7 +2724,16 @@ pub fn run() {
         cx.open_window(opts, move |window, cx| {
             window.set_window_title("miru");
             cx.activate(true);
-            cx.new(|cx| MiruView::new(file_arg.clone(), annotate_start, cfg.clone(), window, cx))
+            cx.new(|cx| {
+                MiruView::new(
+                    file_arg.clone(),
+                    annotate_start,
+                    captured,
+                    cfg.clone(),
+                    window,
+                    cx,
+                )
+            })
         })
         .detach_and_log_err(cx);
     });
@@ -2986,6 +2742,13 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn annotating_existing_file_is_not_a_capture() {
+        let cli = parse_cli_args(&["miru".into(), "--annotate".into(), "/tmp/image.png".into()]);
+        assert!(cli.annotate_start);
+        assert!(cli.capture_mode.is_none());
+    }
 
     #[test]
     fn parse_cli_args_handles_symlink_and_multicall() {
@@ -3056,11 +2819,7 @@ mod tests {
             }
         );
 
-        let region = vec![
-            "okami".into(),
-            "miru".into(),
-            "--capture-region".into(),
-        ];
+        let region = vec!["okami".into(), "miru".into(), "--capture-region".into()];
         assert_eq!(
             parse_cli_args(&region),
             CliOptions {

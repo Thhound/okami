@@ -159,6 +159,11 @@ fn unique_screenshot_path(dir: &Path, ext: &str) -> PathBuf {
 /// Captura tela inteira (`grim`) ou região selecionada (`slurp` + `grim -g`),
 /// respeitando `delay_secs`, `include_cursor`, `save_dir`, `format` e `auto_copy`.
 pub fn capture_screenshot(mode: CaptureMode, settings: &MiruSettings) -> Result<PathBuf, String> {
+    let result=capture_inner(mode,settings);
+    okami_core::diagnostics::record(okami_core::diagnostics::Event::Capture,result.is_err().then_some(-1));
+    result
+}
+fn capture_inner(mode: CaptureMode, settings:&MiruSettings)->Result<PathBuf,String>{
     let region_geom = if mode == CaptureMode::Region {
         let out = Command::new("slurp")
             .output()

@@ -470,6 +470,7 @@ struct PaneState {
     filter_recursive: bool,
     scroll: UniformListScrollHandle,
     devices_scroll: ScrollHandle,
+    selected_disk: Option<String>,
 }
 
 impl PaneState {
@@ -493,6 +494,7 @@ impl PaneState {
             filter_recursive: false,
             scroll: UniformListScrollHandle::new(),
             devices_scroll: ScrollHandle::new(),
+            selected_disk: None,
         }
     }
 
@@ -574,6 +576,8 @@ struct TanaView {
     dir_sizes: HashMap<PathBuf, u64>,
     dir_size_gen: [u64; 2],
     watches: [Option<watch::Watch>;2],
+    watch_problem: [Option<watch::Problem>;2],
+    loading_directory: [bool; 2],
     searching: [bool;2],
     skipped: [usize;2],
     search_gen: [u64; 2],
@@ -581,6 +585,8 @@ struct TanaView {
     free_space: [Option<(u64, u64)>; 2],
     cancel_search: [Arc<std::sync::atomic::AtomicBool>; 2],
     hover_preview: Option<ImagePreview>,
+    grid: bool,
+    grid_columns: [usize;2],
     preview_mode: bool,
     preview_target: Option<PathBuf>,
     quick_look: Option<QuickLookPreview>,
@@ -603,6 +609,7 @@ struct TanaView {
     batch_rename_scroll: ScrollHandle,
     toast: Option<StatusToast>,
 
+    split_drag: Option<(f32,f32)>,
     resizing_sidebar: bool,
     sidebar_scroll: ScrollHandle,
     busy_label: Option<String>,
@@ -612,23 +619,27 @@ impl TanaView {
     fn new(
         start_path: PathBuf,
         start_devices: bool,
+        config: AppConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        let config = AppConfig::load();
+        cx.observe_window_activation(window, |view,window,cx|{
+            if window.is_window_active() && view.active_transfer.is_none() && view.busy_label.is_none(){
+                for idx in 0..=usize::from(view.config.split_view){
+                    if view.watch_problem[idx].is_some() && !view.searching[idx]{view.refresh_pane(idx,cx);}
+                }
+            }
+        }).detach();
         let theme_sig = Palette::current_signature();
         let palette = Palette::current();
         let home_dir = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         let ssh_init = config.ssh_bookmarks.clone();
 
-        let second_start = if start_path.is_dir() {
-            start_path.clone()
-        } else {
-            PathBuf::from(&home_dir)
-        };
+        // The launch path was resolved before the window opened.
+        let second_start = start_path.clone();
 
         let mut view = Self {
             focus_handle,
@@ -646,6 +657,8 @@ impl TanaView {
             dir_sizes: HashMap::new(),
             dir_size_gen: [0, 0],
             watches: Default::default(),
+            watch_problem: Default::default(),
+            loading_directory: [false; 2],
             searching:[false;2],
             skipped:[0;2],
             search_gen: [0, 0],
@@ -653,6 +666,8 @@ impl TanaView {
             free_space: [None; 2],
             cancel_search: Default::default(),
             hover_preview: None,
+            grid: false,
+            grid_columns: [1;2],
             preview_mode: false,
             preview_target: None,
             quick_look: None,
@@ -673,6 +688,7 @@ impl TanaView {
             report_scroll: ScrollHandle::new(),
             batch_rename_scroll: ScrollHandle::new(),
             toast: None,
+            split_drag: None,
             resizing_sidebar: false,
             sidebar_scroll: ScrollHandle::new(),
             busy_label: None,
@@ -696,11 +712,18 @@ impl TanaView {
                         view.palette = Palette::current();
                         cx.notify();
                     }
+                    if crate::config::save_failed(){
+                        view.set_toast("Falha ao salvar configurações do Tana",true);
+                        cx.notify();
+                    }
                     if view.active_transfer.is_some() || view.busy_label.is_some(){return;}
                     for idx in 0..=usize::from(view.config.split_view) {
                         if !view.searching[idx] && view.watches[idx].as_mut().is_some_and(watch::Watch::changed){
                             view.dir_sizes.clear();
                             view.refresh_pane(idx,cx);
+                        } else if let Some(issue)=view.watches[idx].as_ref().and_then(|w| w.1) && view.watch_problem[idx]!=Some(issue){
+                            view.watch_problem[idx]=Some(issue);
+                            cx.notify();
                         }
                     }
                 }).is_err(){break;}
@@ -1809,6 +1832,10 @@ impl TanaView {
     }
 
     fn toggle_split_view(&mut self, cx: &mut Context<Self>) {
+        self.config.split_view = !self.config.split_view;
+        okami_core::diagnostics::record(okami_core::diagnostics::Event::SplitView,None);
+        self.split_drag = None;
+        self.hover_preview = None;
         if self.config.split_view {
             if self.panes[1].back_stack.is_empty() {
                 self.panes[1].location = self.panes[0].location.clone();
@@ -1818,6 +1845,8 @@ impl TanaView {
             self.active_pane = 0;
         }
         self.config.save();
+        self.sync_preview_for_active_pane(cx);
+        cx.notify();
     }
 
     fn toggle_hidden(&mut self, cx: &mut Context<Self>) {
@@ -2040,9 +2069,7 @@ impl TanaView {
     }
 
     fn pin_folder(&mut self, path: PathBuf) {
-        if !path.is_dir() {
-            return;
-        }
+        // All callers pass a directory from the active pane or a directory row.
         if path == PathBuf::from(&self.home_dir) {
             self.set_toast("Home já é fixo no topo da barra lateral", false);
             return;
@@ -2331,7 +2358,7 @@ impl TanaView {
                     self.panes[pane_idx].anchor_idx = Some(idx);
                     self.panes[pane_idx]
                         .scroll
-                        .scroll_to_item(idx, ScrollStrategy::Nearest);
+                        .scroll_to_item(idx/self.grid_columns[pane_idx], ScrollStrategy::Nearest);
                 }
                 let cursor_pos = text_input::char_len(&fname);
                 self.input_mode = InputMode::Rename {
@@ -2635,27 +2662,39 @@ impl TanaView {
         }
 
         let count = self.panes[pane_idx].item_count();
+        let stride=self.grid_columns[pane_idx];
+        if self.grid && matches!(self.panes[pane_idx].location,PaneLocation::Dir(_)) && !mods.control && !mods.alt && count>0 && matches!(key,"left"|"right"|"h"|"l") {
+            let next = match self.panes[pane_idx].cursor_idx {
+                None => 0,
+                Some(idx) if matches!(key, "left" | "h") => idx.saturating_sub(1),
+                Some(idx) => (idx + 1).min(count - 1),
+            };
+            self.select_row(pane_idx,next,false,mods.shift,cx);
+            self.panes[pane_idx].scroll.scroll_to_item(next/stride,ScrollStrategy::Nearest);
+            cx.notify();
+            return;
+        }
         match key {
             "down" | "j" if count > 0 && !mods.control && !mods.alt => {
                 let next = match self.panes[pane_idx].cursor_idx {
-                    Some(i) => (i + 1).min(count - 1),
+                    Some(i) => (i + stride).min(count - 1),
                     None => 0,
                 };
                 self.select_row(pane_idx, next, false, mods.shift, cx);
                 self.panes[pane_idx]
                     .scroll
-                    .scroll_to_item(next, ScrollStrategy::Nearest);
+                    .scroll_to_item(next/stride, ScrollStrategy::Nearest);
                 cx.notify();
             }
             "up" | "k" if count > 0 && !mods.control && !mods.alt => {
                 let next = match self.panes[pane_idx].cursor_idx {
-                    Some(i) => i.saturating_sub(1),
+                    Some(i) => i.saturating_sub(stride),
                     None => 0,
                 };
                 self.select_row(pane_idx, next, false, mods.shift, cx);
                 self.panes[pane_idx]
                     .scroll
-                    .scroll_to_item(next, ScrollStrategy::Nearest);
+                    .scroll_to_item(next/stride, ScrollStrategy::Nearest);
                 cx.notify();
             }
             // Yazi + inline tree: 1st Right expands folder inline; 2nd Right on same expanded folder ENTERS it!
@@ -2761,12 +2800,25 @@ impl TanaView {
                         buf.trim().to_string()
                     };
                     let pb = PathBuf::from(&expanded);
-                    if pb.is_dir() {
-                        self.navigate_pane(self.active_pane, PaneLocation::Dir(pb), cx);
-                        self.input_mode = InputMode::None;
-                    } else {
-                        self.set_toast(format!("Pasta não encontrada: {expanded}"), true);
-                    }
+                    let pane = self.active_pane;
+                    cx.spawn(async move |weak, cx| {
+                        let (pb, valid) = cx.background_executor().spawn(async move {
+                            let valid = pb.is_dir();
+                            (pb, valid)
+                        }).await;
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.active_pane != pane || !matches!(&this.input_mode, InputMode::PathEdit(text) if text == &buf) {
+                                return;
+                            }
+                            if valid {
+                                this.navigate_pane(pane, PaneLocation::Dir(pb), cx);
+                                this.input_mode = InputMode::None;
+                            } else {
+                                this.set_toast(format!("Pasta não encontrada: {expanded}"), true);
+                            }
+                            cx.notify();
+                        });
+                    }).detach();
                 } else if key == "backspace" {
                     if mods.control {
                         buf.clear();
@@ -2818,7 +2870,7 @@ impl TanaView {
                                 self.panes[pane].cursor_idx = Some(idx);
                                 self.panes[pane]
                                     .scroll
-                                    .scroll_to_item(idx, ScrollStrategy::Nearest);
+                                    .scroll_to_item(idx/self.grid_columns[pane], ScrollStrategy::Nearest);
                             }
                             self.sync_preview_for_active_pane(cx);
                             self.set_toast(undo_msg.clone(), false);
@@ -3188,7 +3240,7 @@ impl TanaView {
     // TOP TOOLBAR
     // =========================================================================
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_toolbar(&self, width:f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let pane_idx = self.active_pane;
         let pane = &self.panes[pane_idx];
@@ -3252,7 +3304,7 @@ impl TanaView {
                         .child("Enter · Esc"),
                 )
                 .into_any_element(),
-            _ => self.render_breadcrumbs(pane_idx, cx).into_any_element(),
+            _ => self.render_breadcrumbs(pane_idx, width, cx).into_any_element(),
         };
 
         let filter_active = matches!(self.input_mode, InputMode::Filter);
@@ -3338,6 +3390,19 @@ impl TanaView {
                             }),
                     ),
             )
+            .when(matches!(pane.location,PaneLocation::Dir(_)), |bar|bar.child(
+                div().id("view-grid").cursor_pointer().px_2().h(px(28.)).flex().items_center().rounded_md()
+                .text_size(px(12.)).bg(if self.grid {p.selected}else{p.surface}).hover(move |s|s.bg(p.hover))
+                .child(if self.grid {"Lista"}else{"Grade"})
+                .on_click(cx.listener(|v,_,w,cx|{
+                    v.focus_handle.focus(w,cx);
+                    v.grid=!v.grid;
+                    v.hover_preview=None;
+                    cx.notify();
+                }))))
+            .child(div().id("context-split").cursor_pointer().px_2().h(px(28.)).flex().items_center().rounded_md()
+                .text_size(px(12.)).bg(if self.config.split_view{p.selected}else{p.surface}).hover(move|s|s.bg(p.hover))
+                .child(if self.config.split_view{"Unir"}else{"Dividir"}).on_click(cx.listener(|v,_,_,cx|v.toggle_split_view(cx))))
             .child(
                 div()
                     .id("tb-preview")
@@ -3385,7 +3450,7 @@ impl TanaView {
                         this.toggle_preview_mode(cx);
                         cx.stop_propagation();
                     }))
-                    .child("󰈈 Prévia"),
+                    .child(if self.preview_mode{"Ocultar inspetor"}else{"Inspetor"}),
             )
             .child(
                 div()
@@ -3434,10 +3499,11 @@ impl TanaView {
             )
     }
 
-    fn render_breadcrumbs(&self, pane_idx: usize, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_breadcrumbs(&self, pane_idx: usize, width:f32, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let loc = self.panes[pane_idx].location.clone();
 
+        let remote=matches!(&loc,PaneLocation::Dir(path) if is_gvfs_path(path));
         let mut bar = div()
             .id("breadcrumb-bar")
             .flex_1()
@@ -3446,13 +3512,13 @@ impl TanaView {
             .px(px(11.0))
             .bg(p.surface)
             .border_1()
-            .border_color(p.border_subtle)
-            .rounded(px(99.0))
+            .border_color(if remote{p.warn}else{p.border_subtle})
+            .rounded_md()
             .flex()
             .flex_row()
             .items_center()
             .justify_between()
-            .overflow_x_hidden();
+            .overflow_x_hidden().when(remote,|d|d.child(div().text_color(p.warn).pr_2().text_size(px(11.)).child("Remoto")));
 
         let mut crumbs = div()
             .flex_1()
@@ -3497,7 +3563,14 @@ impl TanaView {
                 let segments =
                     build_breadcrumb_segments(&dir, &self.home_dir, &self.config.ssh_bookmarks);
                 let total = segments.len();
-                for (i, (label, seg_path)) in segments.into_iter().enumerate() {
+                // Keep the current folder visible alongside the filter and inspector controls.
+                let limit=if width<680.{1}else if width<880.{2}else if width<1060.{3}else{5};
+                let skip=total.saturating_sub(limit);
+                if skip>0 {
+                    let parent=segments[skip-1].1.clone();
+                    crumbs=crumbs.child(div().id("crumb-parent").cursor_pointer().px_1().child("…").on_click(cx.listener(move |v,_,_,cx|v.navigate_pane(pane_idx,PaneLocation::Dir(parent.clone()),cx))));
+                }
+                for (i, (label, seg_path)) in segments.into_iter().enumerate().skip(skip) {
                     let is_last = i + 1 == total;
                     if i > 0 {
                         crumbs = crumbs.child(
@@ -3516,8 +3589,7 @@ impl TanaView {
                             .id(("crumb", i))
                             .px(px(6.0))
                             .py(px(2.0))
-                            .flex_shrink_0()
-                            .whitespace_nowrap()
+                            .min_w_0().truncate().when(!is_last,|d|d.max_w(px(86.)))
                             .rounded(px(99.0))
                             .text_size(okami_ui::typeface::text_px(11.0))
                             .font_weight(if is_last {
@@ -4123,18 +4195,8 @@ impl TanaView {
 
                 let mut row = div()
                     .id(("sb-ssh", i))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(p.radius))
-                    .bg(if is_active { p.selected } else { p.surface })
-                    .border_1()
-                    .border_color(if is_active {
-                        p.accent
-                    } else if is_mounted {
-                        p.ok
-                    } else {
-                        p.border_subtle
-                    })
+                    .px(px(8.)).py(px(7.)).bg(if is_active{p.selected}else{p.rail})
+                    .border_l_2().border_color(if is_mounted{p.warn}else{p.border_subtle})
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
@@ -4200,7 +4262,7 @@ impl TanaView {
                                         div()
                                             .text_size(okami_ui::typeface::text_px(9.0))
                                             .text_color(if is_mounted { p.ok } else { p.text_muted })
-                                            .child(if is_mounted { "●" } else { "○" }),
+                                            .child(if is_mounted { "SSH ●" } else { "SSH ○" }),
                                     )
                                     .child(
                                         div()
@@ -4569,7 +4631,7 @@ impl TanaView {
         let mut container = div()
             .id(("pane-box", pane_idx))
             .flex_1()
-            .min_w(px(200.0))
+            .min_w_0()
             .h_full()
             .bg(p.bg)
             .flex()
@@ -4596,6 +4658,9 @@ impl TanaView {
                 }),
             );
 
+        if split {
+            container.style().flex_grow = Some(if pane_idx==0 {self.config.split_ratio} else {1.0-self.config.split_ratio});
+        }
         if split {
             let title = match &pane.location {
                 PaneLocation::Dir(d) => self.format_pretty_path(d),
@@ -4763,7 +4828,7 @@ impl TanaView {
 
         match &pane.location {
             PaneLocation::Dir(_) => container
-                .child(self.render_dir_header(pane_idx, cx))
+                .when(!self.grid,|d|d.child(self.render_dir_header(pane_idx, cx)))
                 .child(self.render_dir_list(pane_idx, cx)),
             PaneLocation::Devices => container.child(self.render_devices_overview(pane_idx, cx)),
             PaneLocation::Trash => container.child(self.render_trash_view(pane_idx, cx)),
@@ -5249,7 +5314,9 @@ impl TanaView {
         }
 
         if count == 0 {
-            let empty_msg = if !pane.filter.is_empty() {
+            let empty_msg = if self.loading_directory[pane_idx] {
+                "Carregando pasta…".to_string()
+            } else if !pane.filter.is_empty() {
                 format!("Nenhum item encontrado para '{}'", pane.filter)
             } else {
                 "Pasta vazia — arraste arquivos aqui ou pressione Ctrl+Shift+N para criar uma pasta"
@@ -5269,12 +5336,14 @@ impl TanaView {
         }
 
         let scroll_handle = pane.scroll.clone();
-        let list_id: ElementId = ("dir-ul", pane_idx).into();
+        let grid=self.grid;
+        let stride=self.grid_columns[pane_idx];
+        let list_id: ElementId = (if grid {"grid-ul"}else{"dir-ul"}, pane_idx).into();
 
         wrapper = wrapper.child(
             uniform_list(
                 list_id,
-                count,
+                count.div_ceil(stride),
                 cx.processor(move |this, range: Range<usize>, _window, cx| {
                     let p = this.palette;
                     let cols = this.config.columns.clone();
@@ -5290,8 +5359,16 @@ impl TanaView {
                         Some(this.panes[pane_idx].selected_paths_ordered())
                     };
 
+                    let selected_dirs = std::sync::Arc::new(if selected_ordered.is_some() {
+                        let pane = &this.panes[pane_idx];
+                        pane.rows.iter().filter(|r| r.entry.is_dir && pane.selected.contains(&r.entry.path))
+                            .map(|r| r.entry.path.clone()).collect::<std::collections::HashSet<_>>()
+                    } else { Default::default() });
                     let mut items = Vec::with_capacity(range.len());
-                    for idx in range {
+                    for line in range {
+                        let mut strip=div().flex().flex_row().w_full();
+                        for idx in line*stride..((line+1)*stride).min(count) {
+
                         let Some(row) = this.panes[pane_idx].rows.get(idx).cloned() else {
                             continue;
                         };
@@ -5308,8 +5385,6 @@ impl TanaView {
 
                         let row_bg = if is_selected {
                             p.selected
-                        } else if idx % 2 == 1 {
-                            p.surface_alt
                         } else {
                             p.bg
                         };
@@ -5326,6 +5401,7 @@ impl TanaView {
                         } else {
                             format!("{} itens", drag_paths.len())
                         };
+                        let dirs = selected_dirs.clone();
                         let drag_payload = DraggedFiles {
                             paths: drag_paths,
                             label: drag_label,
@@ -5489,7 +5565,7 @@ impl TanaView {
                             .cursor_pointer()
                             .hover(|s| if is_selected { s } else { s.bg(p.hover) })
                             .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                if can_preview_img {
+                                if can_preview_img && !this.preview_mode {
                                     if *hovered {
                                         if this
                                             .hover_preview
@@ -5525,9 +5601,9 @@ impl TanaView {
                                     palette: ghost_palette,
                                 })
                             })
-                            .external_drag_payload::<DraggedFiles>(|drag, _window, _cx| {
+                            .external_drag_payload::<DraggedFiles>(move |drag, _window, _cx| {
                                 Some(ExternalDragPayload::Files(FileDragPaths::new(
-                                    drag.paths.iter().map(|p| (p.clone(), p.is_dir())),
+                                    drag.paths.iter().map(|p| (p.clone(), if drag.paths.len()==1 {row_is_dir} else {dirs.contains(p)})),
                                 )))
                             })
                             .drag_over::<DraggedFiles>(move |s, _, _, _| {
@@ -5628,6 +5704,15 @@ impl TanaView {
                                 }),
                             );
 
+                        if grid {
+                            row_el=row_el.w(relative(1./stride as f32)).min_w(px(0.)).h(px(104.))
+                                .flex_col().justify_center().gap_1().overflow_hidden().border_r_1()
+                                .child(div().text_size(px(30.)).text_color(icon_color).child(entry.icon))
+                                .child(div().max_w_full().truncate().text_size(px(12.)).text_color(if is_cut || entry.is_hidden {p.text_muted}else{p.text}).child(entry.name.clone()))
+                                .child(div().text_size(px(10.)).text_color(p.text_muted).child(if entry.is_dir {"Pasta".to_owned()}else{format_size(entry.size)}));
+                            strip=strip.child(row_el);
+                            continue;
+                        }
                         let mut name_cell_opt = Some(name_cell);
                         for &col_kind in &this.config.column_order {
                             if !cols.is_visible(col_kind) {
@@ -5765,7 +5850,9 @@ impl TanaView {
                             }
                         }
 
-                        items.push(row_el);
+                        strip=strip.child(row_el);
+                        }
+                        items.push(strip);
                     }
                     items
                 }),
@@ -5872,9 +5959,23 @@ impl TanaView {
                     ),
             );
 
-        for (di, disk) in self.storage.disks.iter().enumerate() {
-            inner = inner.child(self.render_disk_hardware_card(pane_idx, di, disk, cx));
-        }
+        let disks=&self.storage.disks;
+        let selected=disks.iter().position(|disk|Some(&disk.dev_path)==self.panes[pane_idx].selected_disk.as_ref()).unwrap_or(0);
+        if let Some(disk)=disks.get(selected){
+            let narrow=self.config.split_view || self.preview_mode;
+            let mut rail=div().flex().gap_1().when(narrow,|d|d.flex_wrap().w_full()).when(!narrow,|d|d.flex_col().w(px(178.)).flex_shrink_0());
+            for (i,item) in disks.iter().enumerate(){
+                let path=item.dev_path.clone();
+                rail=rail.child(div().id(("disk-index",pane_idx*1000+i)).cursor_pointer().flex().flex_col().gap_1().p_2()
+                    .border_l_2().border_color(if i==selected{p.accent}else{p.border_subtle})
+                    .bg(if i==selected{p.selected}else{p.surface}).hover(move|s|s.bg(p.hover))
+                    .child(div().truncate().text_size(px(13.)).child(if item.model.is_empty(){item.name.clone()}else{item.model.clone()}))
+                    .child(div().text_size(px(11.)).text_color(p.text_muted).child(format!("{} · {}",item.name,format_size(item.size_bytes))))
+                    .on_click(cx.listener(move|v,_,_,cx|{v.active_pane=pane_idx;v.panes[pane_idx].selected_disk=Some(path.clone());cx.notify();})));
+            }
+            inner=inner.child(div().flex().when(narrow,|d|d.flex_col()).gap_2().child(rail)
+                .child(div().flex_1().min_w_0().child(self.render_disk_hardware_card(pane_idx,selected,disk,cx))));
+        } else {inner=inner.child("Nenhum disco detectado");}
 
         div()
             .id(("dev-overview-scroll", pane_idx))
@@ -6678,7 +6779,7 @@ impl TanaView {
                                 .cursor_pointer()
                                 .hover(|s| if is_sel { s } else { s.bg(p.hover) })
                                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                                    if can_img {
+                                    if can_img && !this.preview_mode {
                                         if *hovered {
                                             if this
                                                 .hover_preview
@@ -7210,10 +7311,19 @@ impl TanaView {
                 "gm-restore-favs",
                 "󰑐 Restaurar favoritos padrão",
                 "",
-                Box::new(|v, _| {
-                    v.config.sidebar_favorites = default_sidebar_favorites();
-                    v.config.save();
-                    v.set_toast("Favoritos padrão restaurados", false);
+                Box::new(|v, cx| {
+                    let before = v.config.sidebar_favorites.clone();
+                    cx.spawn(async move |weak,cx| {
+                        let favorites=cx.background_executor().spawn(async {default_sidebar_favorites()}).await;
+                        let _=weak.update(cx,|v,cx|{
+                            if before==v.config.sidebar_favorites {
+                                v.config.sidebar_favorites=favorites;
+                                v.config.save();
+                                v.set_toast("Favoritos padrão restaurados",false);
+                            } else {v.set_toast("Favoritos alterados durante a leitura",true);}
+                            cx.notify();
+                        });
+                    }).detach();
                 }),
             ))
     }
@@ -9403,7 +9513,7 @@ impl TanaView {
                     .text_size(okami_ui::typeface::text_px(11.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(p.text)
-                    .child("󰈈 Prévia"),
+                    .child("Inspetor"),
             )
             .child(
                 div()
@@ -10218,6 +10328,7 @@ impl TanaView {
                     .items_center()
                     .gap(px(10.0))
                     .child(div().text_color(p.text).child(left_info))
+                    .when_some(self.watch_problem[self.active_pane],|d,issue|d.child(div().text_color(p.text).child(issue.label())))
                     .when_some(clip_badge, |d, b| {
                         d.child(
                             div()
@@ -10297,7 +10408,7 @@ impl TanaView {
                         self.panes[pane].anchor_idx = Some(idx);
                         self.panes[pane]
                             .scroll
-                            .scroll_to_item(idx, ScrollStrategy::Nearest);
+                            .scroll_to_item(idx/self.grid_columns[pane], ScrollStrategy::Nearest);
                     }
                 }
                 let msg = format!("✓ {} item(ns) renomeado(s) em lote", count);
@@ -10845,6 +10956,18 @@ impl Render for TanaView {
         let p = self.palette;
         let split = self.config.split_view;
 
+        let pane_width = (f32::from(window.viewport_size().width) - self.config.sidebar_width
+            - 32.0 - if self.preview_mode {341.0} else {0.0}).max(1.0);
+        for idx in 0..2 {
+            let share=if !split {1.0} else if idx==0 {self.config.split_ratio}else{1.0-self.config.split_ratio};
+            let columns=if self.grid && matches!(self.panes[idx].location,PaneLocation::Dir(_)) {
+                grid_column_count(pane_width, share)
+            } else {1};
+            if self.grid_columns[idx]!=columns {
+                self.grid_columns[idx]=columns;
+                self.panes[idx].scroll.scroll_to_item(self.panes[idx].cursor_idx.unwrap_or(0)/columns,ScrollStrategy::Nearest);
+            }
+        }
         let mut root = div()
             .id("tana-root")
             .track_focus(&self.focus_handle)
@@ -10852,7 +10975,15 @@ impl Render for TanaView {
             .on_modifiers_changed(cx.listener(|_, _, _, cx| {
                 cx.notify();
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((start,ratio))=this.split_drag {
+                    if ev.pressed_button==Some(MouseButton::Left) {
+                        let min=(180.0/pane_width).min(0.45);
+                        this.config.split_ratio=(ratio+(f32::from(ev.position.x)-start)/pane_width).clamp(min,1.0-min);
+                    } else {this.split_drag=None;this.config.save();}
+                    cx.notify();
+                    return;
+                }
                 if this.resizing_sidebar {
                     if ev.pressed_button != Some(MouseButton::Left) {
                         this.resizing_sidebar = false;
@@ -10868,6 +10999,7 @@ impl Render for TanaView {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _, cx| {
+                if this.split_drag.take().is_some() {this.config.save();}
                 if this.resizing_sidebar {
                     this.resizing_sidebar = false;
                     this.config.save();
@@ -10907,7 +11039,14 @@ impl Render for TanaView {
 
         if split {
             panes_area = panes_area
-                .child(div().w(px(1.0)).h_full().bg(p.border_subtle).flex_shrink_0())
+                .child(div().id("pane-divider").w(px(8.)).h_full().flex_shrink_0().cursor_col_resize()
+                    .flex().items_center().justify_center().bg(p.rail).hover(move|s|s.bg(p.hover))
+                    .child(div().w(px(2.)).h(px(42.)).rounded_full().bg(p.accent))
+                    .on_mouse_down(MouseButton::Left,cx.listener(|v,e:&MouseDownEvent,_,cx|{
+                        if e.click_count>=2 {v.config.split_ratio=0.5;v.split_drag=None;v.config.save();}
+                        else {v.split_drag=Some((e.position.x.into(),v.config.split_ratio));}
+                        cx.stop_propagation();cx.notify();
+                    })))
                 .child(self.render_pane(1, cx));
         }
         if self.preview_mode {
@@ -10965,7 +11104,7 @@ impl Render for TanaView {
             .h_full()
             .flex()
             .flex_col()
-            .child(self.render_toolbar(cx))
+            .child(self.render_toolbar(f32::from(window.viewport_size().width)-self.config.sidebar_width,cx))
             .child(panes_area);
 
         if let Some(prog) = self.active_transfer.clone() {
@@ -10976,7 +11115,7 @@ impl Render for TanaView {
         root = root.child(sidebar_shell).child(main_card);
 
         // Hover Image Preview Popup (bottom-right above statusbar so it never blocks clicking!)
-        if let Some(preview) = self.hover_preview.as_ref() {
+        if let Some(preview) = self.hover_preview.as_ref().filter(|_| !self.preview_mode) {
             if self.context_menu.is_none()
                 && self.sidebar_menu.is_none()
                 && self.device_tools_menu.is_none()
@@ -11112,48 +11251,56 @@ pub(crate) fn run() {
         raw_arg.and_then(|raw| if raw.starts_with("file:"){crate::file_manager::local(&raw)}else{Some(PathBuf::from(raw))})
     };
 
-    let start_dir = arg_path
-        .and_then(|p| {
-            let canonical = fs::canonicalize(&p).unwrap_or(p);
-            if canonical.is_dir() {
-                Some(canonical)
-            } else {
-                canonical.parent().map(|d| d.to_path_buf())
-            }
-        })
-        .unwrap_or_else(|| PathBuf::from(&home));
-
     application().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx, _id| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
+        cx.spawn(async move |cx| {
+            let (start_dir,config)=cx.background_executor().spawn(async move {
+                let start_dir = arg_path
+                    .and_then(|p| {
+                        let canonical = fs::canonicalize(&p).unwrap_or(p);
+                        if canonical.is_dir() {
+                            Some(canonical)
+                        } else {
+                            canonical.parent().map(|d| d.to_path_buf())
+                        }
+                    })
+                    .unwrap_or_else(|| PathBuf::from(&home));
 
-        let bounds = Bounds::centered(None, size(px(1160.0), px(720.0)), cx);
-        let opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            window_decorations: Some(WindowDecorations::Client),
-            app_id: Some("tana".into()),
-            titlebar: None,
-            focus: true,
-            show: true,
-            ..Default::default()
-        };
+                let config = AppConfig::load();
+                (start_dir,config)
+            }).await;
+            cx.update(move |cx| {
+                cx.on_window_closed(|cx, _id| {
+                    if cx.windows().is_empty() {
+                        cx.quit();
+                    }
+                })
+                .detach();
 
-        cx.open_window(opts, move |window, cx| {
-            window.set_window_title("tana — Arquivos");
-            cx.activate(true);
-            cx.new(|cx| {
-                let mut view=TanaView::new(start_dir, start_devices, window, cx);
-                if let Some(i)=args.iter().position(|a|a=="--select"){
-                    view.panes[0].selected.extend(args[i+1..].iter().map(PathBuf::from));
-                }
-                view
-            })
-        })
-        .detach_and_log_err(cx);
+                let bounds = Bounds::centered(None, size(px(1160.0), px(720.0)), cx);
+                let opts = WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_decorations: Some(WindowDecorations::Client),
+                    app_id: Some("tana".into()),
+                    titlebar: None,
+                    focus: true,
+                    show: true,
+                    ..Default::default()
+                };
+
+                cx.open_window(opts, move |window, cx| {
+                    window.set_window_title("Tana — Arquivos");
+                    cx.activate(true);
+                    cx.new(|cx| {
+                        let mut view=TanaView::new(start_dir, start_devices, config, window, cx);
+                        if let Some(i)=args.iter().position(|a|a=="--select"){
+                            view.panes[0].selected.extend(args[i+1..].iter().map(PathBuf::from));
+                        }
+                        view
+                    })
+                })
+                .detach_and_log_err(cx);
+            });
+        }).detach();
     });
 }
 
@@ -11190,4 +11337,17 @@ mod tests {
             Some("/home".into())
         );
     }
+}
+
+
+fn grid_column_count(available: f32, share: f32) -> usize {
+    ((available * share / 140.).floor() as usize).max(1)
+}
+
+#[test]
+fn grid_columns_follow_split_and_inspector() {
+    assert_eq!(grid_column_count(1400., 1.), 10);
+    assert_eq!(grid_column_count(1400., 0.5), 5);
+    assert_eq!(grid_column_count(1400. - 341., 0.5), 3);
+    assert_eq!(grid_column_count(90., 0.2), 1);
 }

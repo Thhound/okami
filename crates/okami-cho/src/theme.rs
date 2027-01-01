@@ -31,7 +31,9 @@ pub struct Palette {
 
 impl Palette {
     pub fn okami() -> Self {
-        let u = UiPalette::for_app(AppId::Cho);
+        Self::from_ui(UiPalette::for_app(AppId::Cho))
+    }
+    pub fn from_ui(u: UiPalette) -> Self {
         Self {
             raw: u,
             rail: u.rail,

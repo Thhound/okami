@@ -14,5 +14,7 @@ mod file_manager;
 mod theme;
 
 pub fn run() {
+    let writer = config::start_writer();
     app_main::run();
+    if let Some(writer) = writer { writer.finish(); }
 }

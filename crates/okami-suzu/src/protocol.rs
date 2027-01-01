@@ -179,10 +179,21 @@ pub struct CliResponse {
     pub timeout_normal_ms: u64,
 }
 
+const MAX_MARKUP_BYTES: usize = 16 * 1024;
+
 /// Remove HTML/Pango markup tags safely while decoding common entities.
 pub fn strip_markup(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
+    let bounded = if input.len() > MAX_MARKUP_BYTES {
+        let mut cut = MAX_MARKUP_BYTES;
+        while cut > 0 && !input.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        &input[..cut]
+    } else {
+        input
+    };
+    let mut out = String::with_capacity(bounded.len());
+    let mut chars = bounded.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '<' {
             let mut tag = String::new();
@@ -393,6 +404,28 @@ pub fn resolve_icon_path(raw: &str) -> Option<String> {
     None
 }
 
+// Validate before copying the D-Bus array or allocating the RGBA surface.
+pub(crate) fn valid_hint(w:i32,h:i32,stride:i32,alpha:bool,bits:i32,channels:i32,len:usize)->bool {
+    if !(1..=4096).contains(&w) || !(1..=4096).contains(&h)
+        || bits != 8 || channels != if alpha {4} else {3}
+        || stride < w * channels || len > 16 * 1024 * 1024 {
+        return false;
+    }
+    let last = i64::from(h-1) * i64::from(stride) + i64::from(w * channels);
+    last <= len as i64 && len as i64 <= i64::from(h) * i64::from(stride)
+}
+
+#[test]
+fn image_hint_bounds() {
+    assert!(!valid_hint(0,2,8,false,8,3,14));
+    assert!(valid_hint(2,2,8,false,8,3,14));
+    assert!(valid_hint(2,2,8,true,8,4,16));
+    assert!(!valid_hint(2,2,5,false,8,3,12));
+    assert!(!valid_hint(2,2,8,true,8,4,15));
+    assert!(!valid_hint(2,2,i32::MAX,true,8,4,16));
+    assert!(!valid_hint(4096,4096,16384,true,8,4,67108864));
+}
+
 /// Convert Freedesktop D-Bus `image-data` / `icon_data` raw pixel buffer into a crisp 48px PNG.
 pub fn save_raw_image_hint(
     notif_id: u32,
@@ -404,24 +437,10 @@ pub fn save_raw_image_hint(
     channels: i32,
     data: &[u8],
 ) -> Option<String> {
-    if width <= 0 || height <= 0 || bits_per_sample != 8 || rowstride <= 0 {
+    if !valid_hint(width,height,rowstride,has_alpha,bits_per_sample,channels,data.len()) {
         return None;
     }
-    if channels != 3 && channels != 4 {
-        return None;
-    }
-    let w = width as u32;
-    let h = height as u32;
-    if w > 4096 || h > 4096 {
-        return None;
-    }
-    let rs = rowstride as usize;
-    let ch = channels as usize;
-    let needed = (h as usize).saturating_sub(1).saturating_mul(rs) + (w as usize) * ch;
-    if data.len() < needed {
-        return None;
-    }
-
+    let (w,h,rs,ch) = (width as u32,height as u32,rowstride as usize,channels as usize);
     let mut rgba: RgbaImage = ImageBuffer::new(w, h);
     for y in 0..h {
         let row_off = (y as usize) * rs;
@@ -468,6 +487,19 @@ mod tests {
     fn strip_markup_removes_tags_and_decodes_entities() {
         let raw = "<b>Alerta</b> &amp; <i>status</i><br/>Linha &lt;2&gt; &quot;ok&quot;";
         assert_eq!(strip_markup(raw), "Alerta & status\nLinha <2> \"ok\"");
+    }
+
+    #[test]
+    fn strip_markup_handles_unclosed_tags_utf8_and_huge_payloads() {
+        let unclosed = "<b>Aviso 🚀 sem fechar <a href=\"x\"";
+        let res = strip_markup(unclosed);
+        assert!(res.contains("Aviso 🚀 sem fechar"));
+
+        let huge = "á🚀".repeat(20_000); // > 100 KB multibyte UTF-8
+        assert!(huge.len() > 64 * 1024);
+        let trimmed = strip_markup(&huge);
+        assert!(!trimmed.is_empty());
+        assert!(trimmed.len() <= MAX_MARKUP_BYTES);
     }
 
     #[test]

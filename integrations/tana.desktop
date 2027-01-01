@@ -1,0 +1,13 @@
+[Desktop Entry]
+Name=Tana
+GenericName=Gerenciador de Arquivos
+Comment=Explore arquivos, pastas e dispositivos com o Tana
+Exec=tana %U
+Icon=system-file-manager
+Terminal=false
+Type=Application
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;x-directory/normal;
+InitialPreference=20
+StartupWMClass=tana
+Keywords=arquivos;files;pastas;explorer;gerenciador;ssh;sftp;

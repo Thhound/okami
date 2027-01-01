@@ -256,6 +256,18 @@ fn undo_trash_and_created_preserve_pending_on_failure() {
         return;
     }
     let home = PathBuf::from(env::var_os("TANA_SANDBOX_UNDO").unwrap());
+    use std::os::unix::ffi::OsStrExt;
+    let link = home.join(std::ffi::OsStr::from_bytes(b"link-\xff"));
+    symlink("missing", &link).unwrap();
+    let names = ops::move_to_trash_tracked(std::slice::from_ref(&link)).unwrap();
+    fs::write(&link, b"ocupado").unwrap();
+    let blocked = ops::execute_undo_op(ops::UndoOp::Trash(names.clone()));
+    assert_eq!(blocked.remaining, Some(ops::UndoOp::Trash(names)));
+    assert_eq!(fs::read(&link).unwrap(), b"ocupado");
+    fs::remove_file(&link).unwrap();
+    assert_eq!(ops::execute_undo_op(blocked.remaining.unwrap()).undone, 1);
+    assert_eq!(fs::read_link(&link).unwrap(), Path::new("missing"));
+
     let f1 = home.join("f1.txt");
     let f2 = home.join("f2.txt");
     fs::write(&f1, b"1").unwrap();

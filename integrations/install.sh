@@ -9,7 +9,7 @@ test -x "$src"
 mkdir -p "$bin" "$data/applications" "$data/dbus-1/services"
 backup=$(mktemp -d "$data/okami-before-riot-XXXXXXXX")
 echo "Backup $backup"
-for item in "$bin/okami" "$data/applications/fumi.desktop" "$config/hypr/hyprland.lua" "$config/hypr/okami_shortcuts.lua" "$data/dbus-1/services/org.freedesktop.FileManager1.service";do
+for item in "$bin/okami" "$bin/okami-keyboard" "$data/applications/okami-keyboard.desktop" "$data/applications/fumi.desktop" "$data/applications/tana.desktop" "$config/hypr/hyprland.lua" "$config/hypr/okami_shortcuts.lua" "$data/dbus-1/services/org.freedesktop.FileManager1.service";do
     if test -f "$item";then cp -p "$item" "$backup/";fi
 done
 tmp=$(mktemp "$bin/.okami.XXXXXX")
@@ -19,6 +19,10 @@ for app in obi cho mado miru myaku suzu hibiki tana koma fumi;do
     if [[ ! -e "$bin/$app" && ! -L "$bin/$app" ]];then ln -s okami "$bin/$app";fi
 done
 sed "s|^Exec=.*|Exec=\"$bin/fumi\" --toggle|" integrations/fumi.desktop > "$data/applications/fumi.desktop"
+sed "s|^Exec=.*|Exec=\"$bin/tana\" %U|" integrations/tana.desktop > "$data/applications/tana.desktop"
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$data/applications" 2>/dev/null || true
+fi
 service="$data/dbus-1/services/org.freedesktop.FileManager1.service"
 if [[ "$(xdg-mime query default inode/directory)" == tana.desktop && ! -e "$service" ]];then
     printf '# Okami FileManager1\n[D-BUS Service]\nName=org.freedesktop.FileManager1\nExec="%s/okami" tana --file-manager-service\n' "$bin" >"$service"
@@ -29,6 +33,13 @@ if [[ -f "$config/hypr/hyprland.lua" && ${2:-} == --shortcuts ]];then
         printf '\n-- Okami\nrequire("okami_shortcuts")\n' >> "$config/hypr/hyprland.lua"
     fi
 fi
-if command -v wvkbd-mobintl >/dev/null || [[ -x "$bin/wvkbd-mobintl" ]];then
-    sed "s|^Exec=.*|Exec=\"$bin/cho\" --keyboard|" integrations/okami-keyboard.desktop > "$data/applications/okami-keyboard.desktop"
+sed "s|^Exec=.*|Exec=\"$bin/cho\" --keyboard|" integrations/okami-keyboard.desktop > "$data/applications/okami-keyboard.desktop"
+
+if systemctl --user is-active --quiet suzu.service; then
+    systemctl --user restart suzu.service
+fi
+waybar="$config/waybar/config.jsonc"
+if [[ -f "$waybar" ]] && grep -Fq "$bin/cho --toggle --tab audio" "$waybar"; then
+    cp -p "$waybar" "$backup/"
+    sed -i 's|/cho --toggle --tab audio"|/koma --toggle --tab volumes"|' "$waybar"
 fi

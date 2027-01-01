@@ -1,6 +1,9 @@
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 
 use gpui::{
@@ -28,13 +31,15 @@ enum KomaTab {
     System,
     Disks,
     Server,
+    Volumes,
 }
 
 impl KomaTab {
-    const ALL: [(KomaTab, &'static str); 3] = [
+    const ALL: [(KomaTab, &'static str); 4] = [
         (KomaTab::System, "Sistema"),
         (KomaTab::Disks, "Discos"),
         (KomaTab::Server, "Servidor"),
+        (KomaTab::Volumes, "Volumes"),
     ];
 }
 
@@ -45,11 +50,14 @@ enum ServerRoute {
 }
 
 struct KomaView {
+    popup_size: okami_ui::PopupSize,
     focus_handle: FocusHandle,
     palette: Palette,
     config: KomaConfig,
     settings: KomaSettings,
     settings_open: bool,
+    volume_generation: u64,
+    volumes: okami_cho::audio::AudioSnapshot,
     active_tab: KomaTab,
     scroll: ScrollHandle,
 
@@ -76,6 +84,13 @@ struct KomaView {
 
     toast: Option<(String, bool)>,
     toast_gen: u64,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for KomaView {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+    }
 }
 
 impl KomaView {
@@ -94,13 +109,16 @@ impl KomaView {
             ServerRoute::Lan
         };
 
-        let view = Self {
+        let mut view = Self {
             focus_handle,
+            popup_size: Default::default(),
             palette,
             config: config.clone(),
             settings,
             settings_open: false,
-            active_tab: KomaTab::System,
+            volume_generation: 0,
+            volumes: Default::default(),
+            active_tab: if wants_volumes() { KomaTab::Volumes } else { KomaTab::System },
             scroll: ScrollHandle::new(),
             metrics: LiveMetrics::initial_fast(),
             weather: "󰖐 carregando clima...".into(),
@@ -120,15 +138,24 @@ impl KomaView {
             server_probing: false,
             toast: None,
             toast_gen: 0,
+            cancelled: Arc::new(AtomicBool::new(false)),
         };
+        if wants_volumes() { view.refresh_volumes(cx); }
 
         // Weather (cached 30 min, off-thread)
         let city = config.weather_city.clone();
+        let cancel_weather = view.cancelled.clone();
         cx.spawn(async move |this, cx| {
+            if cancel_weather.load(Ordering::SeqCst) {
+                return;
+            }
             let w = cx
                 .background_executor()
                 .spawn(async move { fetch_weather_cached(&city) })
                 .await;
+            if cancel_weather.load(Ordering::SeqCst) {
+                return;
+            }
             let _ = this.update(cx, |v, cx| {
                 v.weather = w;
                 cx.notify();
@@ -137,28 +164,46 @@ impl KomaView {
         .detach();
 
         // Live 1-second sensor loop (first sample runs immediately off-thread so window maps in ~120ms!)
+        let cancel_sensors = view.cancelled.clone();
         cx.spawn(async move |this, cx| {
+            if cancel_sensors.load(Ordering::SeqCst) {
+                return;
+            }
             let reader_bg = Arc::new(Mutex::new(
                 cx.background_executor()
                     .spawn(async move { SensorReader::new() })
                     .await,
             ));
             loop {
+                if cancel_sensors.load(Ordering::SeqCst) {
+                    break;
+                }
                 let r = reader_bg.clone();
+                let c_bg = cancel_sensors.clone();
                 let next = cx
                     .background_executor()
                     .spawn(async move {
+                        if c_bg.load(Ordering::SeqCst) {
+                            return None;
+                        }
                         let mut guard = r.lock().unwrap();
-                        guard.sample()
+                        Some(guard.sample())
                     })
                     .await;
+                let Some(next) = next else {
+                    break;
+                };
+                if cancel_sensors.load(Ordering::SeqCst) {
+                    break;
+                }
                 let ok = this
                     .update(cx, |v, cx| {
                         v.metrics = next;
+                        if v.active_tab == KomaTab::Volumes { v.refresh_volumes(cx); }
                         cx.notify();
                     })
                     .is_ok();
-                if !ok {
+                if !ok || cancel_sensors.load(Ordering::SeqCst) {
                     break;
                 }
                 cx.background_executor()
@@ -196,6 +241,7 @@ impl KomaView {
         self.scroll.set_offset(point(px(0.0), px(0.0)));
         cx.notify();
         match tab {
+            KomaTab::Volumes => self.refresh_volumes(cx),
             KomaTab::Disks => self.refresh_disks(cx),
             KomaTab::Server if !self.server_probe.checked => self.run_server_probe(cx),
             _ => {}
@@ -291,10 +337,14 @@ impl KomaView {
         match key {
             "escape" => window.remove_window(),
             "q" if ctrl => window.remove_window(),
+            "tab" if ev.keystroke.modifiers.shift => window.focus_prev(cx),
+            "tab" => window.focus_next(cx),
             "1" => self.switch_tab(KomaTab::System, cx),
             "2" => self.switch_tab(KomaTab::Disks, cx),
+            "4" => self.switch_tab(KomaTab::Volumes, cx),
             "3" => self.switch_tab(KomaTab::Server, cx),
             "f5" => match self.active_tab {
+                KomaTab::Volumes => self.refresh_volumes(cx),
                 KomaTab::Disks => self.refresh_disks(cx),
                 KomaTab::Server => self.run_server_probe(cx),
                 KomaTab::System => {}
@@ -496,6 +546,8 @@ impl KomaView {
             tabs = tabs.child(
                 div()
                     .id(format!("koma-tab-{label}"))
+                    .tab_index(0).min_h(px(40.)).border_1().border_color(rgba(0))
+                    .focus_visible(move |s|s.border_color(if active {p.accent_fg}else{p.accent}))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.switch_tab(tab, cx);
                     }))
@@ -2169,10 +2221,12 @@ impl KomaView {
 }
 
 impl Render for KomaView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.popup_size.fit(window, cx, (PANEL_W,if self.active_tab==KomaTab::Volumes {538.}else{PANEL_H}), (20.,24.));
         self.palette = Palette::manga();
         let p = self.palette;
         let body = match self.active_tab {
+            KomaTab::Volumes => self.volume_panel(cx).into_any_element(),
             KomaTab::System => self.render_system_tab(cx).into_any_element(),
             KomaTab::Disks => self.render_disks_tab(cx).into_any_element(),
             KomaTab::Server => self.render_server_tab(cx).into_any_element(),
@@ -2257,6 +2311,7 @@ impl Drop for PidGuard {
     }
 }
 
+fn wants_volumes()->bool {std::env::args().any(|s|s=="volumes"||s=="--tab=volumes")}
 fn handle_existing_instance(toggle: bool) -> bool {
     let path = pid_file_path();
     let Ok(raw) = fs::read_to_string(&path) else {
@@ -2270,9 +2325,10 @@ fn handle_existing_instance(toggle: bool) -> bool {
         let _ = fs::remove_file(&path);
         return false;
     }
+    let same = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default().split(|b|*b==0).any(|a|a==b"volumes"||a==b"--tab=volumes");
     if okami_core::instance::stop_previous_for(pid, "koma") {
         let _ = fs::remove_file(&path);
-        return toggle;
+        return toggle && (!wants_volumes() || same);
     }
     let _ = fs::remove_file(&path);
     false
@@ -2324,7 +2380,7 @@ pub fn run() {
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(PANEL_W), px(PANEL_H)),
+                size(px(PANEL_W), px(if wants_volumes(){538.}else{PANEL_H})),
             ))),
             window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),
@@ -2377,3 +2433,5 @@ mod tests {
         assert!(p.radius >= 0.0);
     }
 }
+
+include!("volumes.rs");

@@ -66,7 +66,7 @@ pub fn keyboard() -> Result<String, String> {
         stop(KEYS)?;
         return Ok("Teclado fechado".into());
     }
-    start(KEYS, tool("wvkbd-mobintl")?, &[], None)?;
+    start(KEYS,std::env::current_exe().map_err(|e|e.to_string())?, &["cho","--keyboard-popup"],None)?;
     Ok("Teclado virtual aberto".into())
 }
 pub fn animated(path: &Path) -> bool {

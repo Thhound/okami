@@ -1,14 +1,15 @@
-//! Utilitários de edição de texto com cursor real em índice de caracteres UTF-8.
+//! Utilitários de edição de texto com cursor real em índice de grafemas estendidos.
+use unicode_segmentation::UnicodeSegmentation;
 
 pub fn char_len(text: &str) -> usize {
-    text.chars().count()
+    text.graphemes(true).count()
 }
 
 pub fn byte_index_at(text: &str, char_idx: usize) -> usize {
     if char_idx == 0 {
         return 0;
     }
-    text.char_indices()
+    text.grapheme_indices(true)
         .nth(char_idx)
         .map(|(byte_idx, _)| byte_idx)
         .unwrap_or(text.len())
@@ -25,7 +26,11 @@ pub fn insert_at_cursor(text: &mut String, cursor_pos: &mut usize, s: &str) {
     clamp_cursor(text, cursor_pos);
     let byte_idx = byte_index_at(text, *cursor_pos);
     text.insert_str(byte_idx, s);
-    *cursor_pos += s.chars().count();
+    // Insertion can merge either neighbor with the new text.
+    *cursor_pos = text
+        .grapheme_indices(true)
+        .take_while(|(i, _)| *i < byte_idx + s.len())
+        .count();
 }
 
 pub fn backspace_at_cursor(text: &mut String, cursor_pos: &mut usize, clear_all: bool) {
@@ -42,6 +47,7 @@ pub fn backspace_at_cursor(text: &mut String, cursor_pos: &mut usize, clear_all:
     let end = byte_index_at(text, *cursor_pos);
     text.drain(start..end);
     *cursor_pos -= 1;
+    clamp_cursor(text, cursor_pos);
 }
 
 pub fn delete_at_cursor(text: &mut String, cursor_pos: &mut usize) {
@@ -53,6 +59,7 @@ pub fn delete_at_cursor(text: &mut String, cursor_pos: &mut usize) {
     let start = byte_index_at(text, *cursor_pos);
     let end = byte_index_at(text, *cursor_pos + 1);
     text.drain(start..end);
+    clamp_cursor(text, cursor_pos);
 }
 
 pub fn move_left(text: &str, cursor_pos: &mut usize) {
@@ -77,25 +84,31 @@ pub fn move_end(text: &str, cursor_pos: &mut usize) {
 }
 
 pub fn move_word_left(text: &str, cursor_pos: &mut usize) {
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<bool> = text
+        .graphemes(true)
+        .map(|g| g.chars().any(char::is_alphanumeric))
+        .collect();
     let mut pos = (*cursor_pos).min(chars.len());
-    while pos > 0 && !chars[pos - 1].is_alphanumeric() {
+    while pos > 0 && !chars[pos - 1] {
         pos -= 1;
     }
-    while pos > 0 && chars[pos - 1].is_alphanumeric() {
+    while pos > 0 && chars[pos - 1] {
         pos -= 1;
     }
     *cursor_pos = pos;
 }
 
 pub fn move_word_right(text: &str, cursor_pos: &mut usize) {
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<bool> = text
+        .graphemes(true)
+        .map(|g| g.chars().any(char::is_alphanumeric))
+        .collect();
     let len = chars.len();
     let mut pos = (*cursor_pos).min(len);
-    while pos < len && !chars[pos].is_alphanumeric() {
+    while pos < len && !chars[pos] {
         pos += 1;
     }
-    while pos < len && chars[pos].is_alphanumeric() {
+    while pos < len && chars[pos] {
         pos += 1;
     }
     *cursor_pos = pos;
@@ -220,4 +233,32 @@ mod tests {
         move_word_right(text, &mut cursor);
         assert_eq!(render_with_caret(text, cursor), "foto_férias 2026.png▏");
     }
+}
+
+#[test]
+fn graphemes_survive_edits_and_joining() {
+    let mut s = String::from("cafe");
+    let mut i = 4;
+    insert_at_cursor(&mut s, &mut i, "\u{301}");
+    assert_eq!(i, 4);
+    insert_at_cursor(&mut s, &mut i, "👨‍👩‍👧");
+    assert_eq!(i, 5);
+    move_left(&s, &mut i);
+    assert_eq!(render_with_caret(&s, i), "cafe\u{301}▏👨‍👩‍👧");
+    move_right(&s, &mut i);
+    backspace_at_cursor(&mut s, &mut i, false);
+    move_word_left(&s, &mut i);
+    assert_eq!(i, 0);
+    move_word_right(&s, &mut i);
+    assert_eq!(i, 4);
+    move_left(&s, &mut i);
+    delete_at_cursor(&mut s, &mut i);
+    assert_eq!(s, "caf");
+    s = "👨👧".into();
+    i = 1;
+    insert_at_cursor(&mut s, &mut i, "\u{200d}");
+    assert_eq!(i, 1);
+    move_home(&mut i);
+    delete_at_cursor(&mut s, &mut i);
+    assert!(s.is_empty());
 }

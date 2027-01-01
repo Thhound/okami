@@ -14,9 +14,16 @@ use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use unicode_segmentation::UnicodeSegmentation;
 
 fn store(path: &Path, body: &str) -> io::Result<()> {
-    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    publish(path, body, true)
+}
+
+fn publish(path: &Path, body: &str, replace: bool) -> io::Result<()> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_file_name(format!(".fumi-{}-{}.tmp", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
     let mut f = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -25,7 +32,14 @@ fn store(path: &Path, body: &str) -> io::Result<()> {
     let result = (|| {
         f.write_all(body.as_bytes())?;
         f.sync_all()?;
-        fs::rename(&tmp, path)
+        if replace {
+            fs::rename(&tmp, path)?;
+        } else {
+            // Publish a complete import without replacing a concurrently created note.
+            fs::hard_link(&tmp, path)?;
+            fs::remove_file(&tmp)?;
+        }
+        fs::File::open(path.parent().unwrap_or(Path::new(".")))?.sync_all()
     })();
     if result.is_err() {
         let _ = fs::remove_file(tmp);
@@ -54,23 +68,9 @@ fn context() -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "Geral".into())
 }
-fn filename(name: &str) -> String {
-    let mut key = String::new();
-    for b in name.bytes().take(76) {
-        if b.is_ascii_alphanumeric() || b == b'-' {
-            key.push(b as char)
-        } else {
-            key.push_str(&format!("_{b:02x}"))
-        }
-    }
-    if name.len() > 76 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        name.hash(&mut h);
-        key.push_str(&format!("-{:016x}", h.finish()));
-    }
-    format!("{key}.md")
-}
+#[path = "note_files.rs"]
+mod note_files;
+use note_files::filename;
 fn migrate(source: &Path, target: &Path) -> io::Result<()> {
     fs::create_dir_all(target)?;
     let marker = target.join(".imported-v1");
@@ -91,7 +91,10 @@ fn migrate(source: &Path, target: &Path) -> io::Result<()> {
         }
         let dest = target.join(item.file_name());
         if !dest.exists() {
-            store(&dest, &fs::read_to_string(path)?)?;
+            match publish(&dest, &fs::read_to_string(path)?, false) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                result => result?,
+            }
         }
     }
     store(&marker, "1")
@@ -137,7 +140,14 @@ fn formatted(body: String) -> gpui::StyledText {
     }
     gpui::StyledText::new(body).with_highlights(spans)
 }
+#[path = "autosave.rs"]
+mod autosave;
+
 struct Notes {
+    writer: autosave::Writer,
+    pending: Option<gpui::Task<()>>,
+    dirty: bool,
+    popup_size: okami_ui::PopupSize,
     sidebar: bool,
     settings: bool,
     creating: Option<String>,
@@ -149,13 +159,60 @@ struct Notes {
     index: usize,
     body: String,
     pos: usize,
+    anchor: Option<usize>,
     error: String,
     scroll: ScrollHandle,
     search: Option<String>,
     undo: Vec<(String, usize)>,
+    last_trashed: Option<(String, String, usize)>,
     pinned: bool,
 }
 impl Notes {
+    fn snapshot(&self) -> autosave::Snapshot {
+        autosave::Snapshot {
+            path: self.path(),
+            content: self.dirty.then(|| (self.names[self.index].clone(), self.body.clone())),
+            cursor: self.pos,
+        }
+    }
+
+    fn flush(&mut self) -> bool {
+        if self.pending.is_none() && !self.dirty { return self.error.is_empty(); }
+        let generation = self.writer.advance();
+        self.pending = None;
+        match self.writer.save(generation, self.snapshot()) {
+            Ok(()) => {
+                self.dirty = false;
+                self.error.clear();
+                true
+            }
+            Err(e) => {
+                self.error = e.to_string();
+                false
+            }
+        }
+    }
+
+    fn schedule(&mut self, cx: &mut Context<Self>) {
+        let writer = self.writer.clone();
+        let generation = writer.advance();
+        self.pending = Some(cx.spawn(async move |this, cx| {
+            smol::Timer::after(std::time::Duration::from_millis(350)).await;
+            let Ok(snapshot) = this.update(cx, |note, _| note.snapshot()) else { return };
+            let result = smol::unblock(move || writer.save(generation, snapshot)).await;
+            let _ = this.update(cx, |note, cx| {
+                if note.writer.current(generation) {
+                    note.pending = None;
+                    match result {
+                        Ok(()) => { note.dirty = false; note.error.clear(); }
+                        Err(e) => note.error = e.to_string(),
+                    }
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     fn path(&self) -> PathBuf {
         self.dir.join(filename(&self.names[self.index]))
     }
@@ -168,6 +225,7 @@ impl Notes {
         };
         self.pinned = path.with_extension("pin").exists();
         self.undo.clear();
+        self.anchor = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.pos = fs::read_to_string(path.with_extension("cursor"))
             .ok()
@@ -177,7 +235,7 @@ impl Notes {
         Ok(())
     }
     fn select(&mut self, i: usize) {
-        if !self.error.is_empty() {
+        if !self.flush() {
             return;
         }
         let old = self.index;
@@ -188,35 +246,45 @@ impl Notes {
         }
     }
     fn trash(&mut self) {
-        if !self.error.is_empty() {
+        if !self.flush() {
             return;
         }
         let path = self.path();
-        if !path.is_file() {
+        // An explicit --note can open a blank draft next to existing notes.
+        // Discard only a truly absent, untouched draft, never a failed read.
+        if matches!(path.try_exists(), Ok(false)) && self.body.is_empty() {
+            if self.names.len() > 1 {
+                self.names.remove(self.index);
+                self.index = 0;
+                self.select(0);
+            }
             return;
         }
-        if !Command::new("gio")
-            .arg("trash")
-            .arg(&path)
-            .status()
-            .is_ok_and(|s| s.success())
-        {
+        if !path.is_file() {
+            self.error = "Não foi possível acessar a nota".into();
+            return;
+        }
+        let trashed_name = self.names[self.index].clone();
+        let trashed_body = self.body.clone();
+        let trashed_pos = self.pos;
+        let moved=note_files::trash(&path);
+        okami_core::diagnostics::record(okami_core::diagnostics::Event::NoteTrash,(!moved).then_some(-1));
+        if !moved {
             self.error = "Não foi possível mover à lixeira".into();
             return;
         }
-        for ext in ["name", "pin", "cursor"] {
-            let _ = fs::remove_file(path.with_extension(ext));
-        }
+        self.last_trashed = Some((trashed_name, trashed_body, trashed_pos));
         self.names.remove(self.index);
         if self.names.is_empty() {
-            self.names.push("Geral".into());
+            self.names.push(context());
         }
         self.index = 0;
         self.body.clear();
         self.pos = 0;
         self.select(0);
     }
-    fn mark(&mut self, i: usize) {
+    fn mark(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.anchor = None;
         let (a, b) = MARKS[i];
         let start = self.body[..self.pos]
             .char_indices()
@@ -234,15 +302,17 @@ impl Notes {
         self.body.insert_str(end, b);
         self.body.insert_str(start, a);
         self.pos = end + a.len() + if start == end { 0 } else { b.len() };
-        self.error = store(&self.path(), &self.body)
-            .and_then(|_| store(&self.path().with_extension("name"), &self.names[self.index]))
-            .err()
-            .map(|e| e.to_string())
-            .unwrap_or_default();
+        self.dirty = true;
+        self.schedule(cx);
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control;
+        if (k == "enter" && (self.creating.is_some() || self.search.is_some())
+            || ctrl && k == "p") && !self.flush() {
+            cx.notify();
+            return;
+        }
         if let Some(title) = &mut self.creating {
             match k {
                 "escape" => self.creating = None,
@@ -311,7 +381,7 @@ impl Notes {
                     return;
                 }
                 "b" | "i" if ctrl => {
-                    self.mark(usize::from(k == "i"));
+                    self.mark(usize::from(k == "i"), cx);
                     cx.notify();
                     return;
                 }
@@ -361,6 +431,7 @@ impl Notes {
             return;
         }
         if ctrl && k == "p" {
+            if !self.path().is_file() { return; }
             let path = self.path().with_extension("pin");
             let result = if self.pinned {
                 fs::remove_file(path)
@@ -373,19 +444,42 @@ impl Notes {
             cx.notify();
             return;
         }
+        if ctrl && k == "a" {
+            self.anchor = Some(0);
+            self.pos = self.body.len();
+            cx.notify();
+            return;
+        }
+        let selected = selection(self.anchor, self.pos);
+        if ctrl && matches!(k, "c" | "x") {
+            let range = selected.clone().unwrap_or(0..self.body.len());
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.body[range].to_owned()));
+            if k == "c" || selected.is_none() {
+                return;
+            }
+        }
+        let shift = e.keystroke.modifiers.shift;
+        let motion = matches!(k, "left" | "right" | "up" | "down" | "home" | "end");
+        if motion {
+            if shift {
+                self.anchor.get_or_insert(self.pos);
+            } else {
+                self.anchor = None;
+            }
+        }
         let before = self.body[..self.pos]
-            .char_indices()
+            .grapheme_indices(true)
             .next_back()
             .map_or(0, |(i, _)| i);
         let after = self.pos
             + self.body[self.pos..]
-                .chars()
+                .graphemes(true)
                 .next()
-                .map_or(0, char::len_utf8);
+                .map_or(0, str::len);
         let mut insert = String::new();
         let previous_pos = self.pos;
         let old = if matches!(k, "backspace" | "delete" | "enter" | "space")
-            || ctrl && matches!(k, "v" | "l")
+            || ctrl && matches!(k, "v" | "l" | "x")
             || (!ctrl && e.keystroke.key_char.is_some())
         {
             Some(self.body.clone())
@@ -395,25 +489,45 @@ impl Notes {
         match k {
             "z" if ctrl => {
                 if let Some((body, pos)) = self.undo.pop() {
+                    self.anchor = None;
                     self.body = body;
                     self.pos = pos;
+                } else if let Some((name, body, pos)) = self.last_trashed.take() {
+                    let restore_path = self.dir.join(note_files::filename(&name));
+                    if store(&restore_path, &body).is_ok() {
+                        let _ = store(&restore_path.with_extension("name"), &name);
+                        if !self.names.contains(&name) {
+                            self.names.insert(0, name.clone());
+                        }
+                        if let Some(i) = self.names.iter().position(|n| n == &name) {
+                            self.index = i;
+                        }
+                        self.anchor = None;
+                        self.body = body;
+                        self.pos = pos.min(self.body.len());
+                        self.dirty = false;
+                        self.error.clear();
+                        cx.notify();
+                    }
+                    return;
                 } else {
                     return;
                 }
             }
             "escape" if self.error.is_empty() => {
-                w.remove_window();
+                if self.flush() { w.remove_window(); } else { cx.notify(); }
                 return;
             }
             "tab" if self.error.is_empty() => {
-                let prev = self.index;
-                self.index = (prev + 1) % self.names.len();
-                if let Err(e) = self.load() {
-                    self.index = prev;
-                    self.error = e.to_string();
-                }
+                self.select((self.index + 1) % self.names.len());
                 cx.notify();
                 return;
+            }
+            "left" if !shift && selected.is_some() => {
+                self.pos = selected.as_ref().map_or(before, |r| r.start)
+            }
+            "right" if !shift && selected.is_some() => {
+                self.pos = selected.as_ref().map_or(after, |r| r.end)
             }
             "left" => self.pos = before,
             "right" => self.pos = after,
@@ -425,7 +539,7 @@ impl Notes {
             }
             "up" | "down" => {
                 let start = self.body[..self.pos].rfind('\n').map_or(0, |i| i + 1);
-                let col = self.body[start..self.pos].chars().count();
+                let col = self.body[start..self.pos].graphemes(true).count();
                 let next = if k == "up" {
                     if start == 0 {
                         return;
@@ -439,12 +553,14 @@ impl Notes {
                 };
                 self.pos = next
                     + self.body[next..]
-                        .chars()
-                        .take_while(|c| *c != '\n')
+                        .graphemes(true)
+                        .take_while(|c| *c != "\n")
                         .take(col)
-                        .map(char::len_utf8)
+                        .map(str::len)
                         .sum::<usize>();
             }
+            "delete" | "backspace" if selected.is_some() => {}
+            "x" if ctrl => {}
             "backspace" => {
                 self.body.replace_range(before..self.pos, "");
                 self.pos = before
@@ -473,32 +589,39 @@ impl Notes {
             }
             _ => return,
         }
+        if !motion
+            && (!insert.is_empty() || matches!(k, "delete" | "backspace") || ctrl && k == "x")
+        {
+            if let Some(range) = selected {
+                self.pos = range.start;
+                self.body.replace_range(range, "");
+            }
+            self.anchor = None;
+        }
         self.body.insert_str(self.pos, &insert);
         self.pos += insert.len();
         if let Some(old) = old.filter(|s| *s != self.body) {
             if self.undo.len() >= 50 {
                 self.undo.remove(0);
             }
+            self.last_trashed = None;
             self.undo.push((old, previous_pos));
         }
-        if !matches!(k, "left" | "right" | "home" | "end" | "up" | "down") {
-            self.error = store(&self.path(), &self.body)
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
-            if self.error.is_empty() {
-                let _ = store(&self.path().with_extension("name"), &self.names[self.index]);
-            }
-        }
-        let _ = store(&self.path().with_extension("cursor"), &self.pos.to_string());
+        self.dirty |= !motion;
+        if ctrl && k == "s" { self.flush(); } else { self.schedule(cx); }
         cx.notify();
     }
 }
 impl Render for Notes {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.popup_size.fit(window, cx, (490.,480.), (20.,32.));
         let p = UiPalette::for_app(AppId::Fumi);
         let mut body = self.body.clone();
-        body.insert(self.pos, '│');
+        let selected = selection(self.anchor, self.pos);
+        if selected.is_none() {
+            body.insert(self.pos, '│');
+        }
+        let mut offset = 0;
         div()
             .size_full()
             .rounded(px(15.))
@@ -518,18 +641,26 @@ impl Render for Notes {
                     .child(format!(
                         "FUMI  {}  /  {}",
                         if self.pinned { "★" } else { "" },
-                        self.names[self.index]
+                        if self.path().exists() {
+                            self.names[self.index].as_str()
+                        } else {
+                            "Nova nota"
+                        }
                     )),
             )
             .child({
-                let mut bar = div().flex().items_center().gap_1();
-                for (i, label) in ["☰", "+", "B", "𝑰", "Realce", "Cor", "⚙"]
+                let mut bar = div().flex().flex_wrap().items_center().gap_1();
+                for (i, label) in ["☰", "+", "B", "𝑰", "Realce", "Cor", "⚙", "Lixeira"]
                     .into_iter()
                     .enumerate()
                 {
+                    let label = if i == 7 && !self.path().is_file() {
+                        if self.names.len() == 1 { continue; }
+                        "Descartar"
+                    } else { label };
                     bar = bar.child(
                         div()
-                            .id(("tool", i))
+                            .id(("tool", i)).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center()
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -540,8 +671,9 @@ impl Render for Notes {
                                 match i {
                                     0 => this.sidebar = !this.sidebar,
                                     1 => this.creating = Some(String::new()),
+                                    7 => this.trash(),
                                     6 => this.settings = !this.settings,
-                                    _ => this.mark(i - 2),
+                                    _ => this.mark(i - 2, cx),
                                 }
                                 cx.notify();
                             })),
@@ -605,22 +737,28 @@ impl Render for Notes {
                                 .overflow_y_scroll()
                                 .w(px(142.))
                                 .text_size(px(13.))
-                                .children(self.names.iter().enumerate().map(|(i, name)| {
-                                    div()
-                                        .id(("note", i))
-                                        .cursor_pointer()
-                                        .py_2()
-                                        .text_color(if i == self.index {
-                                            p.accent
-                                        } else {
-                                            p.text_muted
-                                        })
-                                        .child(name.clone())
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select(i);
-                                            cx.notify();
-                                        }))
-                                })),
+                                .children(
+                                    self.names
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(_, n)| self.dir.join(filename(n)).is_file())
+                                        .map(|(i, name)| {
+                                            div()
+                                                .id(("note", i))
+                                                .cursor_pointer()
+                                                .py_2()
+                                                .text_color(if i == self.index {
+                                                    p.accent
+                                                } else {
+                                                    p.text_muted
+                                                })
+                                                .child(name.clone())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.select(i);
+                                                    cx.notify();
+                                                }))
+                                        }),
+                                ),
                         )
                     })
                     .child(
@@ -638,12 +776,32 @@ impl Render for Notes {
                             })
                             .text_size(okami_ui::typeface::text_px(15.))
                             .children(body.split('\n').map(|line| {
+                                let start = offset;
+                                offset += line.len() + 1;
+                                let highlight = selected
+                                    .as_ref()
+                                    .map(|r| {
+                                        r.start.saturating_sub(start).min(line.len())
+                                            ..r.end.saturating_sub(start).min(line.len())
+                                    })
+                                    .filter(|r| !r.is_empty());
                                 div()
                                     .min_h(px(24.))
                                     .when(self.ruled, |d| {
                                         d.border_b_1().border_color(p.border_subtle)
                                     })
-                                    .child(formatted(line.to_string()))
+                                    .child(if let Some(r) = highlight {
+                                        gpui::StyledText::new(line.to_owned()).with_highlights([(
+                                            r,
+                                            gpui::HighlightStyle {
+                                                background_color: Some(p.accent.into()),
+                                                color: Some(p.accent_fg.into()),
+                                                ..Default::default()
+                                            },
+                                        )])
+                                    } else {
+                                        formatted(line.to_string())
+                                    })
                             })),
                     ),
             )
@@ -656,7 +814,7 @@ impl Render for Notes {
                         p.danger
                     })
                     .child(if self.error.is_empty() {
-                        "Markdown   ·   Salvamento automático".to_string()
+                        if self.dirty { "Salvando…".to_string() } else { "Markdown   ·   Salvamento automático".to_string() }
                     } else {
                         format!(
                             "Erro: {} · Ctrl+S para tentar novamente",
@@ -711,10 +869,35 @@ fn handle_existing_instance(toggle: bool) -> bool {
     false
 }
 
+fn instance_lock(path: &Path) -> io::Result<fs::File> {
+    let file = fs::OpenOptions::new().write(true).create(true).truncate(false).mode(0o600).open(path)?;
+    file.try_lock().map_err(io::Error::from)?;
+    Ok(file)
+}
+
 pub fn run() {
-    if !std::env::args().any(|a| a == "--migrate") && handle_existing_instance(!std::env::args().any(|a|a=="--settings")) {
+    if !std::env::args().any(|a| a == "--migrate")
+        && handle_existing_instance(!std::env::args().any(|a| a == "--settings"))
+    {
         return;
     }
+    // Settings may have just signalled the old instance. Allow its lock to drain.
+    let lock_path = pid_file_path().with_extension("lock");
+    let mut lock = instance_lock(&lock_path);
+    if std::env::args().any(|a| a == "--settings") {
+        for _ in 0..25 {
+            if !matches!(&lock, Err(e) if e.kind() == io::ErrorKind::WouldBlock) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            lock = instance_lock(&lock_path);
+        }
+    }
+    let _lock = match lock {
+        Ok(lock) => lock,
+        Err(e) => {
+            eprintln!("Fumi: {e}");
+            return;
+        }
+    };
     let dir = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -740,23 +923,11 @@ pub fn run() {
     }
     let prefs = fs::read_to_string(dir.join(".settings")).unwrap_or_default();
     let _guard = PidGuard::acquire();
-    let mut names = vec![context(), "Geral".into()];
-    names.dedup();
-    let mut extra = Vec::new();
-    for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("name") {
-            continue;
-        }
-        if let Ok(label) = fs::read_to_string(&path) {
-            if !names.contains(&label) && dir.join(filename(&label)).with_extension("name") == path
-            {
-                extra.push((!path.with_extension("pin").exists(), label));
-            }
-        }
+    let current = context();
+    let mut names = note_files::list(&dir, &current);
+    if names.is_empty() || (std::env::args().any(|a| a == "--note") && !names.contains(&current)) {
+        names.insert(0, current);
     }
-    extra.sort();
-    names.extend(extra.into_iter().map(|(_, n)| n));
 
     application().run(move |cx: &mut App| {
         cx.on_window_closed(|cx, _id| {
@@ -795,17 +966,42 @@ pub fn run() {
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 focus.focus(window, cx);
+                let weak = cx.weak_entity();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.update(cx, |note: &mut Notes, cx| {
+                        let ok = note.flush();
+                        cx.notify();
+                        ok
+                    }).unwrap_or(true)
+                });
+                if let Ok(mut signals) = async_signal::Signals::new([async_signal::Signal::Term]) {
+                    cx.spawn_in(window, async move |this, cx| {
+                        use smol::stream::StreamExt;
+                        while signals.next().await.is_some() {
+                            if this.update_in(cx, |note, window, cx| {
+                                if note.flush() { window.remove_window(); true }
+                                else { cx.notify(); false }
+                            }).unwrap_or(true) { break; }
+                        }
+                    }).detach();
+                }
                 let mut n = Notes {
+                    writer: Default::default(),
+                    pending: None,
+                    dirty: false,
+                    popup_size: Default::default(),
                     focus,
                     dir,
                     names,
                     index: 0,
                     body: String::new(),
                     pos: 0,
+                    anchor: None,
                     error: String::new(),
                     scroll: ScrollHandle::new(),
                     search: None,
                     undo: vec![],
+                    last_trashed: None,
                     pinned: false,
                     sidebar: false,
                     settings: std::env::args().any(|a| a == "--settings"),
@@ -840,18 +1036,65 @@ fn save_replaces_unicode_note() {
 
 #[test]
 fn import_keeps_existing_notes_and_runs_once() {
-    let root = std::env::temp_dir().join(format!("fumi-import-{}",std::process::id()));
+    let root = std::env::temp_dir().join(format!("fumi-import-{}", std::process::id()));
     fs::create_dir(&root).unwrap();
-    let dest=root.join("Fumi");
+    let dest = root.join("Fumi");
     fs::create_dir(&dest).unwrap();
-    fs::write(root.join("a.md"),"antiga").unwrap();
-    fs::write(dest.join("a.md"),"nova").unwrap();
-    fs::write(root.join("b.md"),"文 · coração").unwrap();
-    migrate(&root,&dest).unwrap();
-    assert_eq!(fs::read_to_string(dest.join("a.md")).unwrap(),"nova");
-    assert_eq!(fs::read_to_string(dest.join("b.md")).unwrap(),"文 · coração");
+    fs::write(root.join("a.md"), "antiga").unwrap();
+    fs::write(dest.join("a.md"), "nova").unwrap();
+    fs::write(root.join("b.md"), "文 · coração").unwrap();
+    migrate(&root, &dest).unwrap();
+    assert_eq!(fs::read_to_string(dest.join("a.md")).unwrap(), "nova");
+    assert_eq!(
+        fs::read_to_string(dest.join("b.md")).unwrap(),
+        "文 · coração"
+    );
     fs::remove_file(dest.join("b.md")).unwrap();
-    migrate(&root,&dest).unwrap();
+    migrate(&root, &dest).unwrap();
     assert!(!dest.join("b.md").exists());
     fs::remove_dir_all(root).unwrap();
+}
+
+fn selection(anchor: Option<usize>, pos: usize) -> Option<std::ops::Range<usize>> {
+    anchor.filter(|&a| a != pos).map(|a| a.min(pos)..a.max(pos))
+}
+#[test]
+fn selection_works_in_both_directions() {
+    let s = "ação\n👨‍👩‍👧";
+    assert_eq!(selection(Some(0), s.len()), selection(Some(s.len()), 0));
+    assert_eq!(selection(Some(1), 1), None);
+}
+
+#[test]
+fn lock_and_no_clobber_import() {
+    let dir = std::env::temp_dir().join(format!("fumi-lock-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("test.lock");
+    let guard = instance_lock(&path).unwrap();
+    assert!(instance_lock(&path).is_err());
+    drop(guard);
+    drop(instance_lock(&path).unwrap());
+    let note = dir.join("a.md");
+    publish(&note, "nova", false).unwrap();
+    assert_eq!(publish(&note, "antiga", false).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read_to_string(note).unwrap(), "nova");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn store_atomic_permissions_and_no_leftover_tmp() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("fumi-test-store-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let note = dir.join("nota.md");
+    store(&note, "conteúdo seguro").unwrap();
+    assert_eq!(fs::read_to_string(&note).unwrap(), "conteúdo seguro");
+    let mode = fs::metadata(&note).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    let entries: Vec<_> = fs::read_dir(&dir).unwrap().flatten().collect();
+    assert_eq!(entries.len(), 1);
+    assert!(!entries[0].file_name().to_string_lossy().ends_with(".tmp"));
+    fs::remove_dir_all(dir).unwrap();
 }

@@ -13,3 +13,7 @@ okami-core.workspace = true
 okami-ui.workspace = true
 image.workspace = true
 serde_json.workspace = true
+wayland-client = "0.31"
+wayland-backend = "0.3"
+wayland-scanner = "0.31"
+xkbcommon = "0.8"

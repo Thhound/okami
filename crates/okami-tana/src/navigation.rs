@@ -12,6 +12,8 @@ impl TanaView {
         let stop = self.cancel_search[pane_idx].clone();
         let generation = self.search_gen[pane_idx];
         self.watches[pane_idx] = None;
+        self.watch_problem[pane_idx] = None;
+        self.loading_directory[pane_idx] = false;
         self.searching[pane_idx] = false;
         self.skipped[pane_idx] = 0;
         self.free_space[pane_idx] = None;
@@ -25,9 +27,8 @@ impl TanaView {
                 let filter = pane.filter.clone();
                 let local = !is_gvfs_path(&dir);
                 let recursive = pane.filter_recursive && !filter.trim().is_empty() && local;
-                if local {
-                    self.watches[pane_idx] = watch::Watch::new(&dir, expanded.iter());
-                }
+
+                self.loading_directory[pane_idx] = true;
                 self.searching[pane_idx] = recursive;
                 let sizes = if sort == SortColumn::Size {
                     self.dir_sizes.clone()
@@ -49,6 +50,7 @@ impl TanaView {
                     }
                     let (tx, rx) = std::sync::mpsc::channel::<Vec<VisibleRow>>();
                     let worker = cx.background_executor().spawn(async move {
+                        let monitor = watch::Watch::new(&dir, expanded.iter());
                         let space = if local {
                             partition_free_space_for(&dir)
                         } else {
@@ -79,7 +81,7 @@ impl TanaView {
                                 &sizes,
                             )
                         };
-                        (space, result, skipped)
+                        (space, result, skipped, monitor)
                     });
                     if recursive {
                         loop {
@@ -107,11 +109,19 @@ impl TanaView {
                             }
                         }
                     }
-                    let (space, result, skipped) = worker.await;
+                    let (space, result, skipped, monitor) = worker.await;
                     let _ = this.update(cx, |view, cx| {
                         if view.search_gen[pane_idx] != generation {
                             return;
                         }
+                        match monitor {
+                            Ok(w) => {
+                                view.watch_problem[pane_idx] = w.1;
+                                view.watches[pane_idx] = Some(w);
+                            }
+                            Err(problem) => view.watch_problem[pane_idx] = Some(problem),
+                        }
+                        view.loading_directory[pane_idx] = false;
                         view.searching[pane_idx] = false;
                         view.skipped[pane_idx] = skipped;
                         view.free_space[pane_idx] = space;
@@ -149,7 +159,7 @@ impl TanaView {
                                         {
                                             pane.cursor_idx = Some(i);
                                             pane.anchor_idx = Some(i);
-                                            pane.scroll.scroll_to_item(i, ScrollStrategy::Nearest);
+                                            pane.scroll.scroll_to_item(i / view.grid_columns[pane_idx], ScrollStrategy::Nearest);
                                         }
                                     }
                                 }
@@ -158,6 +168,10 @@ impl TanaView {
                                 }
                             }
                             Err(e) => {
+                                okami_core::diagnostics::record(
+                                    okami_core::diagnostics::Event::DirectoryRead,
+                                    None,
+                                );
                                 pane.rows.clear();
                                 pane.clear_selection();
                                 pane.error_msg = Some(e);

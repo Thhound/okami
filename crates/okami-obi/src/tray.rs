@@ -25,7 +25,7 @@ pub struct TrayHandle {
 }
 
 enum TrayAction {
-    Context(String, String, i32),
+    Context(String, String, i32, i32),
     Activate {
         bus_name: String,
         object_path: String,
@@ -37,8 +37,8 @@ enum TrayAction {
 }
 
 impl TrayHandle {
-    pub fn context(&self, bus: String, path: String, x: i32) {
-        let _ = self.cmd_tx.try_send(TrayAction::Context(bus, path, x));
+    pub fn context(&self, bus: String, path: String, x: i32, width: i32) {
+        let _ = self.cmd_tx.try_send(TrayAction::Context(bus, path, x, width));
     }
     pub fn activate(&self, bus_name: String, object_path: String) {
         let _ = self.cmd_tx.try_send(TrayAction::Activate {
@@ -199,12 +199,36 @@ fn find_sni_named_icon(name: &str, extra_theme: &str) -> Option<String> {
     crate::hypr::resolve_class_icon(clean)
 }
 
+fn argb32_to_rgba(w: i32, h: i32, argb: &[u8]) -> Option<RgbaImage> {
+    if w <= 0 || h <= 0 || w > 512 || h > 512 {
+        return None;
+    }
+    let wu = w as u32;
+    let hu = h as u32;
+    let needed = (wu as usize).checked_mul(hu as usize)?.checked_mul(4)?;
+    if argb.len() < needed {
+        return None;
+    }
+    let mut rgba: RgbaImage = ImageBuffer::new(wu, hu);
+    for y in 0..hu {
+        for x in 0..wu {
+            let off = ((y * wu + x) * 4) as usize;
+            let a = argb[off];
+            let r = argb[off + 1];
+            let g = argb[off + 2];
+            let b = argb[off + 3];
+            rgba.put_pixel(x, y, Rgba([r, g, b, a]));
+        }
+    }
+    Some(rgba)
+}
+
 fn save_argb_pixmap(key: &str, val: &OwnedValue) -> Option<String> {
     let Value::Array(arr) = &**val else {
         return None;
     };
     // Pick the pixmap closest to 24..48 px
-    let mut best: Option<(u32, u32, Vec<u8>)> = None;
+    let mut best: Option<(i32, i32, Vec<u8>)> = None;
     for elem in arr.iter() {
         let Value::Structure(st) = elem else {
             continue;
@@ -214,11 +238,11 @@ fn save_argb_pixmap(key: &str, val: &OwnedValue) -> Option<String> {
             continue;
         }
         let w = match &fields[0] {
-            Value::I32(v) if *v > 0 && *v <= 512 => *v as u32,
+            Value::I32(v) if *v > 0 && *v <= 512 => *v,
             _ => continue,
         };
         let h = match &fields[1] {
-            Value::I32(v) if *v > 0 && *v <= 512 => *v as u32,
+            Value::I32(v) if *v > 0 && *v <= 512 => *v,
             _ => continue,
         };
         let bytes: Vec<u8> = match &fields[2] {
@@ -231,14 +255,17 @@ fn save_argb_pixmap(key: &str, val: &OwnedValue) -> Option<String> {
                 .collect(),
             _ => continue,
         };
-        if bytes.len() < (w * h * 4) as usize {
+        let Some(needed) = (w as usize).checked_mul(h as usize).and_then(|n| n.checked_mul(4)) else {
+            continue;
+        };
+        if bytes.len() < needed {
             continue;
         }
         let better = match &best {
             None => true,
             Some((bw, _, _)) => {
-                let score_cur = (*bw as i32 - 32).abs();
-                let score_new = (w as i32 - 32).abs();
+                let score_cur = (*bw - 32).abs();
+                let score_new = (w - 32).abs();
                 score_new < score_cur
             }
         };
@@ -248,17 +275,7 @@ fn save_argb_pixmap(key: &str, val: &OwnedValue) -> Option<String> {
     }
 
     let (w, h, argb) = best?;
-    let mut rgba: RgbaImage = ImageBuffer::new(w, h);
-    for y in 0..h {
-        for x in 0..w {
-            let off = ((y * w + x) * 4) as usize;
-            let a = argb[off];
-            let r = argb[off + 1];
-            let g = argb[off + 2];
-            let b = argb[off + 3];
-            rgba.put_pixel(x, y, Rgba([r, g, b, a]));
-        }
-    }
+    let rgba = argb32_to_rgba(w, h, &argb)?;
     let final_img = if w > 24 || h > 24 {
         image::imageops::resize(&rgba, 24, 24, FilterType::Triangle)
     } else {
@@ -396,7 +413,7 @@ pub fn start_tray_service(on_items: impl Fn(Vec<TrayEntry>) + Send + 'static) ->
                 smol::spawn(async move {
                     while let Ok(act) = cmd_rx.recv().await {
                         match act {
-                            TrayAction::Context(bus, path, x) => {
+                            TrayAction::Context(bus, path, x, width) => {
                                 if let Ok(p) = Proxy::new(
                                     &c,
                                     bus.as_str(),
@@ -410,34 +427,13 @@ pub fn start_tray_service(on_items: impl Fn(Vec<TrayEntry>) + Send + 'static) ->
                                         .await
                                     {
                                         if menu.as_str() != "/" && menu.as_str() != "/NO_DBUSMENU" {
-                                            let spec = okami_core::lua_config::resolve_theme_for(
-                                                okami_theme::AppId::Obi,
-                                            );
-                                            let hex = |c: u32| format!("#{c:06x}");
-                                            let bg = hex(spec.bg);
-                                            let fg = hex(spec.text);
-                                            let hover = hex(spec.hover);
-                                            let border = hex(spec.border_subtle);
-                                            let accent = hex(spec.accent);
-                                            let rad = format!("{}", spec.card_radius.round() as i32);
-                                            let x_s = x.to_string();
-                                            crate::services::spawn_detached(
-                                                "/usr/bin/python3",
-                                                &[
-                                                    "-c",
-                                                    include_str!("menu.py"),
-                                                    &bus,
-                                                    menu.as_str(),
-                                                    &x_s,
-                                                    &bg,
-                                                    &fg,
-                                                    &hover,
-                                                    &border,
-                                                    &accent,
-                                                    &rad,
-                                                ],
-                                            );
-                                            continue;
+                                            if let Ok(exe) = std::env::current_exe() {
+                                                crate::services::spawn_detached(
+                                                    &exe.to_string_lossy(),
+                                                    &["obi", "--tray-menu", &bus, menu.as_str(), &x.to_string(), &width.to_string()],
+                                                );
+                                                continue;
+                                            }
                                         }
                                     }
                                     let _ = p.call_method("ContextMenu", &(x, 33i32)).await;
@@ -582,4 +578,48 @@ pub fn start_tray_service(on_items: impl Fn(Vec<TrayEntry>) + Send + 'static) ->
     });
 
     TrayHandle { cmd_tx }
+}
+
+#[cfg(test)]
+fn prune_dead_owner(items: &mut Vec<String>, dead_owner: &str) -> Vec<String> {
+    let mut removed = Vec::new();
+    items.retain(|raw| {
+        let (bus, _) = split_sni_service_pub(raw);
+        if bus == dead_owner {
+            removed.push(raw.clone());
+            false
+        } else {
+            true
+        }
+    });
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn argb32_to_rgba_rejects_invalid_dimensions_and_truncated_buffers() {
+        assert!(argb32_to_rgba(0, 16, &[0; 64]).is_none());
+        assert!(argb32_to_rgba(16, 0, &[0; 64]).is_none());
+        assert!(argb32_to_rgba(-4, 4, &[0; 64]).is_none());
+        assert!(argb32_to_rgba(4096, 4096, &[0; 64]).is_none());
+        assert!(argb32_to_rgba(2, 2, &[0; 15]).is_none());
+
+        let img = argb32_to_rgba(1, 1, &[0x80, 0x11, 0x22, 0x33]).expect("valid 1x1");
+        assert_eq!(*img.get_pixel(0, 0), Rgba([0x11, 0x22, 0x33, 0x80]));
+    }
+
+    #[test]
+    fn prune_dead_owner_removes_ghost_sni_items() {
+        let mut items = vec![
+            ":1.55/org/ayatana/NotificationItem/discord".into(),
+            ":1.99/StatusNotifierItem".into(),
+            ":1.55/StatusNotifierItem".into(),
+        ];
+        let removed = prune_dead_owner(&mut items, ":1.55");
+        assert_eq!(removed.len(), 2);
+        assert_eq!(items, vec![":1.99/StatusNotifierItem"]);
+    }
 }

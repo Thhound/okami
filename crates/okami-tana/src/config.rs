@@ -239,6 +239,7 @@ pub struct SidebarFavorite {
 #[derive(Clone, Debug)]
 pub struct AppConfig {
     pub sidebar_width: f32,
+    pub split_ratio: f32,
     pub show_hidden: bool,
     pub split_view: bool,
     pub folders_first: bool,
@@ -256,6 +257,7 @@ impl Default for AppConfig {
         }
         Self {
             sidebar_width: 244.0,
+            split_ratio: 0.5,
             show_hidden: false,
             split_view: false,
             folders_first: true,
@@ -272,15 +274,72 @@ pub fn config_path() -> PathBuf {
     PathBuf::from(home).join(".config/tana/config.json")
 }
 
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+static FAILED: AtomicBool = AtomicBool::new(false);
+static SAVER: OnceLock<mpsc::SyncSender<bool>> = OnceLock::new();
+static LATEST: Mutex<Option<AppConfig>> = Mutex::new(None);
+pub(crate) fn save_failed() -> bool {
+    FAILED.swap(false, Ordering::Relaxed)
+}
+fn report(error: std::io::Error) {
+    okami_core::diagnostics::record(
+        okami_core::diagnostics::Event::SaveConfig,
+        error.raw_os_error(),
+    );
+    FAILED.store(true, Ordering::Relaxed);
+}
+pub(crate) struct Writer(std::thread::JoinHandle<()>);
+pub(crate) fn start_writer() -> Option<Writer> {
+    let (tx, rx) = mpsc::sync_channel(1);
+    let worker = std::thread::Builder::new()
+        .name("tana-config".into())
+        .spawn(move || {
+            while let Ok(stop) = rx.recv() {
+                let pending = LATEST.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(config) = pending
+                    && let Err(error) = config.save_to(&config_path())
+                {
+                    report(error);
+                }
+                if stop {
+                    break;
+                }
+            }
+        })
+        .ok()?;
+    SAVER.set(tx).ok()?;
+    Some(Writer(worker))
+}
+impl Writer {
+    pub(crate) fn finish(self) {
+        if let Some(tx) = SAVER.get() {
+            let _ = tx.send(true);
+        }
+        if self.0.join().is_err() {
+            report(std::io::Error::other("config"));
+        }
+    }
+}
+
 impl AppConfig {
     pub fn load() -> Self {
         let path = config_path();
-        let Ok(raw) = fs::read_to_string(&path) else {
-            let cfg = Self::default();
-            cfg.save();
-            return cfg;
-        };
-        Self::parse(&raw)
+        match fs::read_to_string(&path) {
+            Ok(raw) => Self::parse(&raw),
+            Err(e) => {
+                let cfg = Self::default();
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    cfg.save()
+                } else {
+                    report(e)
+                }
+                cfg
+            }
+        }
     }
 
     pub fn reorder_column(&mut self, from: ColumnKind, to: ColumnKind) -> bool {
@@ -346,22 +405,39 @@ impl AppConfig {
         let col_order_str: Vec<&str> = self.column_order.iter().map(|c| c.key()).collect();
         let mut out = String::new();
         out.push_str("{\n");
-        out.push_str(&format!("  \"sidebar_width\": {:.1},\n", self.sidebar_width));
+        out.push_str(&format!(
+            "  \"sidebar_width\": {:.1},\n",
+            self.sidebar_width
+        ));
+        out.push_str(&format!("  \"split_ratio\": {:.5},\n", self.split_ratio));
         out.push_str(&format!("  \"show_hidden\": {},\n", self.show_hidden));
         out.push_str(&format!("  \"split_view\": {},\n", self.split_view));
         out.push_str(&format!("  \"folders_first\": {},\n", self.folders_first));
         out.push_str(&format!("  \"col_size\": {},\n", self.columns.size));
         out.push_str(&format!("  \"col_kind\": {},\n", self.columns.kind));
         out.push_str(&format!("  \"col_modified\": {},\n", self.columns.modified));
-        out.push_str(&format!("  \"col_permissions\": {},\n", self.columns.permissions));
+        out.push_str(&format!(
+            "  \"col_permissions\": {},\n",
+            self.columns.permissions
+        ));
         out.push_str(&format!("  \"col_owner\": {},\n", self.columns.owner));
-        out.push_str(&format!("  \"col_extension\": {},\n", self.columns.extension));
+        out.push_str(&format!(
+            "  \"col_extension\": {},\n",
+            self.columns.extension
+        ));
         out.push_str(&format!("  \"col_created\": {},\n", self.columns.created));
-        out.push_str(&format!("  \"column_order\": \"{}\",\n", col_order_str.join(",")));
+        out.push_str(&format!(
+            "  \"column_order\": \"{}\",\n",
+            col_order_str.join(",")
+        ));
 
         out.push_str("  \"ssh_bookmarks\": [\n");
         for (i, bm) in self.ssh_bookmarks.iter().enumerate() {
-            let comma = if i + 1 < self.ssh_bookmarks.len() { "," } else { "" };
+            let comma = if i + 1 < self.ssh_bookmarks.len() {
+                ","
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "    {{\"name\": \"{}\", \"user\": \"{}\", \"host\": \"{}\", \"port\": {}, \"remote_path\": \"{}\"}}{}\n",
                 esc(&bm.name),
@@ -376,7 +452,11 @@ impl AppConfig {
 
         out.push_str("  \"sidebar_favorites\": [\n");
         for (i, fav) in self.sidebar_favorites.iter().enumerate() {
-            let comma = if i + 1 < self.sidebar_favorites.len() { "," } else { "" };
+            let comma = if i + 1 < self.sidebar_favorites.len() {
+                ","
+            } else {
+                ""
+            };
             out.push_str(&format!(
                 "    {{\"name\": \"{}\", \"path\": \"{}\", \"icon\": \"{}\"}}{}\n",
                 esc(&fav.name),
@@ -396,8 +476,15 @@ impl AppConfig {
     }
 
     pub fn save(&self) {
-        let path = config_path();
-        let _ = self.save_to(&path);
+        if let Some(tx) = SAVER.get() {
+            *LATEST.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.clone());
+            // A full queue already has a wakeup for the latest snapshot.
+            if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(false) {
+                report(std::io::Error::other("config"));
+            }
+        } else if let Err(error) = self.save_to(&config_path()) {
+            report(error);
+        }
     }
 
     pub fn parse(raw: &str) -> Self {
@@ -452,7 +539,8 @@ impl AppConfig {
             if (section == "favorites" || section == "pinned") && t.starts_with('{') {
                 let name = extract_json_str(t, "name").unwrap_or_default();
                 let path = extract_json_str(t, "path").unwrap_or_default();
-                let icon = extract_json_str(t, "icon").unwrap_or_else(|| icon_for_favorite_path(Path::new(&path)).into());
+                let icon = extract_json_str(t, "icon")
+                    .unwrap_or_else(|| icon_for_favorite_path(Path::new(&path)).into());
                 if !path.is_empty() {
                     let pb = PathBuf::from(&path);
                     let label = if name.is_empty() {
@@ -476,6 +564,9 @@ impl AppConfig {
                 continue;
             }
 
+            if let Some(v) = parse_f32_field(t, "split_ratio").filter(|v| v.is_finite()) {
+                cfg.split_ratio = v.clamp(0.01, 0.99);
+            }
             if let Some(v) = parse_f32_field(t, "sidebar_width") {
                 cfg.sidebar_width = v.clamp(180.0, 420.0);
             } else if let Some(v) = parse_bool_field(t, "show_hidden") {
@@ -789,10 +880,8 @@ mod tests {
         );
 
         // Serialize -> atomic write to temp file -> read -> parse
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "okami-tana-config-test-{}",
-            std::process::id()
-        ));
+        let tmp_dir =
+            std::env::temp_dir().join(format!("okami-tana-config-test-{}", std::process::id()));
         let tmp_path = tmp_dir.join("config.json");
         let _ = fs::remove_dir_all(&tmp_dir);
         cfg.save_to(&tmp_path).expect("atomic save should succeed");
@@ -821,9 +910,15 @@ mod tests {
     #[test]
     fn extract_json_str_preserves_multibyte_utf8_and_nerd_icons() {
         let obj = r#"{"name": "Vídeos & Músicas", "icon": "󰈙", "path": "/home/u/Vídeos"}"#;
-        assert_eq!(extract_json_str(obj, "name").as_deref(), Some("Vídeos & Músicas"));
+        assert_eq!(
+            extract_json_str(obj, "name").as_deref(),
+            Some("Vídeos & Músicas")
+        );
         assert_eq!(extract_json_str(obj, "icon").as_deref(), Some("󰈙"));
-        assert_eq!(extract_json_str(obj, "path").as_deref(), Some("/home/u/Vídeos"));
+        assert_eq!(
+            extract_json_str(obj, "path").as_deref(),
+            Some("/home/u/Vídeos")
+        );
     }
 
     #[test]
@@ -850,4 +945,39 @@ mod tests {
         assert!(lan.is_lan());
         assert_eq!(lan.ssh_command(), "ssh -p 2222 servidor@192.168.1.20");
     }
+}
+
+#[test]
+fn flushes_latest_config_on_shutdown() {
+    if std::env::var_os("TANA_WRITER_CHILD").is_some() {
+        let writer = start_writer().unwrap();
+        let mut config = AppConfig::default();
+        for i in 0..100 {
+            config.show_hidden = i % 2 == 1;
+            config.save();
+        }
+        writer.finish();
+        assert!(!save_failed());
+        assert!(AppConfig::load().show_hidden);
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("tana-test-writer-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "config::flushes_latest_config_on_shutdown"])
+        .env("HOME", &root)
+        .env("TANA_WRITER_CHILD", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(root.join(".config/tana/config.json").is_file());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn split_ratio_roundtrip() {
+    let mut cfg=AppConfig::parse("{}");
+    assert_eq!(cfg.split_ratio,0.5);
+    cfg.split_ratio=0.372;
+    assert_eq!(AppConfig::parse(&cfg.to_json_string()).split_ratio,0.372);
 }

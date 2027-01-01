@@ -47,10 +47,9 @@ impl MonitorInfo {
 }
 
 pub fn read_hypr_monitors() -> Vec<MonitorInfo> {
-    let Ok(out) = Command::new("hyprctl").args(["monitors", "-j"]).output() else {
+    let Ok(raw) = okami_core::wm::default_backend().query_json("monitors") else {
         return Vec::new();
     };
-    let raw = String::from_utf8_lossy(&out.stdout);
     let mut monitors = Vec::new();
 
     for chunk in split_top_level_json_objects(&raw) {
@@ -141,17 +140,25 @@ fn split_top_level_json_objects(raw: &str) -> Vec<&str> {
     out
 }
 
-/// Apply a Hyprland 0.57+ Lua `hl.monitor(...)` spec via `hyprctl eval`.
+/// Apply a Hyprland 0.57+ Lua `hl.monitor(...)` spec via `WmBackend`.
 pub fn apply_monitor_spec(lua_spec: &str) -> Result<(), String> {
-    let out = Command::new("hyprctl")
-        .args(["eval", lua_spec])
-        .output()
-        .map_err(|e| format!("Falha ao executar hyprctl eval: {e}"))?;
-    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    if !out.status.success() || (!stdout.is_empty() && stdout != "ok") {
-        let msg = if !stderr.is_empty() { stderr } else { stdout };
-        return Err(msg);
+    okami_core::wm::default_backend().eval_config(lua_spec)
+}
+
+pub fn validate_monitor_params(
+    width: u32,
+    height: u32,
+    refresh: f32,
+    scale: f32,
+) -> Result<(), String> {
+    if width < 320 || height < 200 || width > 16384 || height > 16384 {
+        return Err(format!("Resolução inválida: {width}x{height}"));
+    }
+    if !refresh.is_finite() || refresh <= 0.0 || refresh > 1000.0 {
+        return Err(format!("Taxa de atualização inválida: {refresh}"));
+    }
+    if !scale.is_finite() || scale <= 0.0 || !(0.5..=4.0).contains(&scale) {
+        return Err(format!("Escala inválida: {scale}"));
     }
     Ok(())
 }
@@ -164,7 +171,11 @@ pub fn build_monitor_spec(
     transform: u8,
 ) -> String {
     let clean_mode = mode.trim_end_matches("Hz");
-    let safe_scale = scale.clamp(0.75, 2.5);
+    let safe_scale = if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.75, 2.5)
+    } else {
+        1.0
+    };
     let safe_tr = transform.min(3);
     format!(
         "hl.monitor({{ output = \"{}\", mode = \"{}\", position = \"{}\", scale = {:.2}, transform = {} }})",
@@ -806,6 +817,20 @@ fn extract_json_bool(block: &str, key: &str) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_monitor_params_rejects_invalid_values() {
+        assert!(validate_monitor_params(1920, 1080, 60.0, 1.0).is_ok());
+        assert!(validate_monitor_params(2560, 1440, 144.0, 1.25).is_ok());
+        assert!(validate_monitor_params(0, 1080, 60.0, 1.0).is_err());
+        assert!(validate_monitor_params(1920, 0, 60.0, 1.0).is_err());
+        assert!(validate_monitor_params(1920, 1080, 0.0, 1.0).is_err());
+        assert!(validate_monitor_params(1920, 1080, -60.0, 1.0).is_err());
+        assert!(validate_monitor_params(1920, 1080, 60.0, 0.0).is_err());
+        assert!(validate_monitor_params(1920, 1080, 60.0, -1.0).is_err());
+        assert!(validate_monitor_params(1920, 1080, f32::NAN, 1.0).is_err());
+        assert!(validate_monitor_params(1920, 1080, 60.0, f32::INFINITY).is_err());
+    }
 
     #[test]
     fn visual_settings_persist_atomically_with_real_theme_borders() {

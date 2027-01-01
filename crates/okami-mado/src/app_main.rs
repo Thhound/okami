@@ -14,8 +14,7 @@ use okami_core::celular::open_celular;
 use okami_core::instance::{runtime_pid_file, stop_previous_for};
 use okami_theme::AppId;
 use okami_ui::{
-    app_brand_badge, app_brand_compact, translucent_bg, translucent_border,
-    translucent_surface,
+    app_brand_badge,
 };
 
 use crate::apps::{
@@ -29,8 +28,8 @@ use crate::config::{
 use crate::theme::Palette;
 
 const WIDE_W: f32 = 948.0;
-const COMPACT_W: f32 = 340.0;
-const APPS_H: f32 = 540.0;
+const COMPACT_W: f32 = 520.0;
+const APPS_H: f32 = 580.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MadoMode {
@@ -174,6 +173,8 @@ struct MadoView {
     search_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     query: String,
     is_compact: bool,
+    filter: Option<AppCategory>,
+    managing: bool,
     selected_idx: usize,
     all_scroll: UniformListScrollHandle,
     cat_scroll: UniformListScrollHandle,
@@ -236,6 +237,8 @@ impl MadoView {
             search_cancel: Default::default(),
             query: String::new(),
             is_compact: false,
+            filter: None,
+            managing: false,
             selected_idx: 0,
             all_scroll: UniformListScrollHandle::new(),
             cat_scroll: UniformListScrollHandle::new(),
@@ -260,6 +263,7 @@ impl MadoView {
                 }
             }
             view.rebuild_app_lists();
+            view.is_compact=true;
         } else if mode == MadoMode::Clipboard {
             view.rebuild_clip_filter();
             view.update_clip_preview();
@@ -277,7 +281,7 @@ impl MadoView {
         self.search_cancel.store(true,Ordering::Relaxed);
         self.search_cancel=Default::default();
         let cancel=self.search_cancel.clone();
-        let q=self.query.trim().to_lowercase();
+        let q=crate::apps::search_key(self.query.trim());
         if q.chars().count()<3 || q.starts_with('='){return}
         cx.spawn(async move |this,cx|{
             cx.background_executor().timer(std::time::Duration::from_millis(220)).await;
@@ -297,7 +301,7 @@ impl MadoView {
                         if matches!(path.to_str(),Some("/proc"|"/sys"|"/dev"|"/run")){continue}
                         let Ok(kind)=e.file_type() else{continue};
                         if kind.is_dir(){dirs.push(path.clone());}else if !kind.is_file(){continue}
-                        if e.file_name().to_string_lossy().to_lowercase().contains(&q) && path.to_str().is_some(){hits.push((path,kind.is_dir()));}
+                        if crate::apps::search_key(&e.file_name().to_string_lossy()).contains(&q) && path.to_str().is_some(){hits.push((path,kind.is_dir()));}
                     }
                 }
                 hits
@@ -308,7 +312,7 @@ impl MadoView {
                     let name=path.file_name().unwrap_or_default().to_string_lossy();
                     let full=path.display().to_string();
                     view.filtered_indices.push(view.all_apps.len());
-                    view.all_apps.push(AppEntry{id:format!("path:{full}"),name:format!("{name}  ·  {}",path.parent().unwrap().display()),generic:String::new(),comment:String::new(),exec:String::new(),terminal:false,category:AppCategory::Sistema,icon:if dir{"DIR"}else{"ARQ"},keywords:String::new()});
+                    view.all_apps.push(AppEntry{id:format!("path:{full}"),name:format!("{name}  ·  {}",path.parent().unwrap().display()),generic:String::new(),comment:String::new(),exec:String::new(),working_dir:None,terminal:false,category:AppCategory::Sistema,icon:if dir{"DIR"}else{"ARQ"},keywords:String::new()});
                 }
                 cx.notify();
             });
@@ -320,6 +324,7 @@ impl MadoView {
         let q = self.query.trim();
         let mut scored: Vec<(i32, usize)> = Vec::new();
         for (i, app) in self.all_apps.iter().enumerate() {
+            if q.is_empty() && self.filter.is_some_and(|c|app.category!=c){continue;}
             let usage = self.config.usage_counts.get(&app.id).copied().unwrap_or(0);
             if let Some(sc) = score_app(app, q, usage) {
                 scored.push((sc, i));
@@ -357,12 +362,12 @@ impl MadoView {
     }
 
     fn rebuild_clip_filter(&mut self) {
-        let q = self.clip_query.trim().to_lowercase();
+        let q = crate::apps::search_key(self.clip_query.trim());
         self.clip_filtered = self
             .clip_entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| q.is_empty() || e.preview.to_lowercase().contains(&q))
+            .filter(|(_, e)| q.is_empty() || crate::apps::search_key(&e.preview).contains(&q))
             .map(|(i, _)| i)
             .collect();
         if self.clip_selected >= self.clip_filtered.len() {
@@ -383,17 +388,22 @@ impl MadoView {
         if self.mode != MadoMode::Apps {
             return;
         }
-        let want_compact = !self.query.is_empty();
+        let want_compact = !self.managing;
         if want_compact == self.is_compact {
             return;
         }
         self.is_compact = want_compact;
         let target_w = if want_compact { COMPACT_W } else { WIDE_W };
         window.resize(size(px(target_w), px(APPS_H)));
+        self.resize_moldura(target_w);
+    }
+
+    fn resize_moldura(&self,target_w:f32){
+        let pid = std::process::id();
         let w_int = target_w as u32;
         let h_int = APPS_H as u32;
         let lua = format!(
-            "hl.dispatch(hl.dsp.window.resize({{ exact = true, x = {w_int}, y = {h_int}, window = \"class:^mado$\" }}))"
+            "hl.dispatch(hl.dsp.window.resize({{ exact = true, x = {w_int}, y = {h_int}, window = \"pid:{pid}\" }}))"
         );
         let _ = spawn_detached("hyprctl", &["eval", &lua]);
     }
@@ -407,7 +417,9 @@ impl MadoView {
         }
         if let Some(app) = self.all_apps.iter().find(|a| a.id == app_id).cloned() {
             self.config.record_launch(&app.id);
-            match launch_app(&app) {
+            let launched=launch_app(&app);
+            okami_core::diagnostics::record(okami_core::diagnostics::Event::Launch,launched.is_err().then_some(-1));
+            match launched {
                 Ok(()) => window.remove_window(),
                 Err(e) => self.toast = Some((e, true)),
             }
@@ -462,7 +474,8 @@ exec gtk-launch com.t3tools.T3Code"#;
         if let Some((cat,name))=&mut self.edit_cat{
             match key{
                 "escape"=>self.edit_cat=None,
-                "backspace"=>{name.pop();},
+                "backspace"=>erase(name, mods.control, false),
+                "u" if mods.control => name.clear(),
                 "enter" if !name.trim().is_empty()=>{
                     let cat=if *cat==AppCategory::Custom(0){AppCategory::Custom((1..).find(|n|!self.labels.contains_key(&format!("custom-{n}"))).unwrap())}else{*cat};let title=name.trim().to_owned();
                     self.labels.insert(cat.storage(),title);
@@ -538,12 +551,8 @@ exec gtk-launch com.t3tools.T3Code"#;
             cx.notify();
             return;
         }
-        if key == "backspace" {
-            if mods.control {
-                self.query.clear();
-            } else {
-                self.query.pop();
-            }
+        if key == "backspace" || (mods.control && key == "u") {
+            erase(&mut self.query, mods.control, key == "u");
             self.selected_idx = 0;
             self.rebuild_app_lists(); self.search_files(cx);
             self.sync_apps_window_width(window);
@@ -654,12 +663,8 @@ exec gtk-launch com.t3tools.T3Code"#;
             }
             return;
         }
-        if key == "backspace" {
-            if mods.control {
-                self.clip_query.clear();
-            } else {
-                self.clip_query.pop();
-            }
+        if key == "backspace" || (mods.control && key == "u") {
+            erase(&mut self.clip_query, mods.control, key == "u");
             self.clip_selected = 0;
             self.rebuild_clip_filter();
             self.update_clip_preview();
@@ -735,9 +740,9 @@ exec gtk-launch com.t3tools.T3Code"#;
             .w(px(38.0))
             .py(px(4.0))
             .rounded(px(btn_r))
-            .bg(translucent_surface(&p.raw))
+            .bg(p.surface)
             .border_1()
-            .border_color(translucent_border(&p.raw))
+            .border_color(p.border_subtle)
             .drag_over::<DragApp>(move |s, _, _, _| s.border_color(p.accent).bg(p.selected))
             .on_drop(cx.listener(|this, drag: &DragApp, _, cx| {
                 match this.config.pin_rail_favorite(&drag.id) {
@@ -959,9 +964,8 @@ exec gtk-launch com.t3tools.T3Code"#;
                     .flex_col()
                     .items_center()
                     .gap(px(8.0))
-                    // Assinatura fixa no canto superior esquerdo
-                    .child(app_brand_compact(AppId::Mado, &p.raw))
-                    .child(div().w(px(28.0)).h(px(1.0)).bg(p.border_subtle))
+
+
                     // 1. Monitor de Recursos (myaku)
                     .child(top_btn(
                         "rail-myaku",
@@ -1002,6 +1006,28 @@ exec gtk-launch com.t3tools.T3Code"#;
         let p = self.palette;
         let compact = self.is_compact;
 
+        let mut header=div().flex().items_center().gap_1().px_3().pt_2().flex_shrink_0()
+            .child(div().font_weight(FontWeight::BOLD).text_size(px(17.)).child("Mado"));
+        for (i,id) in self.config.favorites.iter().take(7).enumerate(){
+            if let Some(app)=self.all_apps.iter().find(|a|&a.id==id){
+                let id=app.id.clone();let name=app.name.clone();
+                header=header.child(div().id(("moldura-pin",i)).cursor_pointer().size(px(30.)).flex().items_center().justify_center().rounded_md().bg(p.surface)
+                .hover(move|s|s.bg(p.selected)).child(app.icon)
+                .on_hover(cx.listener(move|v,over:&bool,_,cx|{v.rail_hint=over.then(||name.clone());cx.notify();}))
+                .on_click(cx.listener(move|v,_,w,_|v.launch_by_id(&id,w))));
+            }
+        }
+        header=header.child(div().flex_1()).child(div().id("manage-mado").cursor_pointer().text_size(px(12.)).text_color(p.text_muted).hover(move|s|s.text_color(p.accent))
+        .child(if compact{"Organizar"}else{"Voltar"})
+        .on_click(cx.listener(|v,_,w,cx|{v.managing=!v.managing;v.filter=None;v.selected_idx=0;v.rebuild_app_lists();v.sync_apps_window_width(w);cx.notify();})));
+        let mut index=div().id("mado-index").max_h(px(108.)).overflow_y_scroll().flex_shrink_0().flex().flex_wrap().px_2().border_y_1().border_color(p.border_subtle);
+        for (i,cat) in std::iter::once(None).chain(self.categories().into_iter().map(Some)).enumerate(){
+            let active=self.filter==cat;
+            index=index.child(div().id(("mado-category",i)).cursor_pointer().px_2().py_1().text_size(px(12.)).border_b_2()
+                .border_color(if active{p.accent}else{p.bg}).text_color(if active{p.text}else{p.text_muted}).hover(move|s|s.text_color(p.accent))
+                .child(cat.map(|c|self.cat_title(c)).unwrap_or_else(||"Todos".into()))
+                .on_click(cx.listener(move|v,_,_,cx|{v.filter=cat;v.selected_idx=0;v.rebuild_app_lists();v.all_scroll.scroll_to_item(0,ScrollStrategy::Top);cx.notify();})));
+        }
         let main_area = {
             let search_row = div()
                 .w_full()
@@ -1014,7 +1040,7 @@ exec gtk-launch com.t3tools.T3Code"#;
                 .justify_between()
                 .child(
                     div()
-                        .w(px(if compact { 238.0 } else { 226.0 }))
+                        .when(compact,|d|d.flex_1()).when(!compact,|d|d.w(px(260.)))
                         .h(px(30.0))
                         .px(px(10.0))
                         .rounded(px(p.radius))
@@ -1125,15 +1151,17 @@ exec gtk-launch com.t3tools.T3Code"#;
                     div()
                         .flex_1()
                         .h_full()
-                        .rounded(px(p.card_radius))
-                        .bg(translucent_bg(&p.raw))
-                        .border_1()
-                        .border_color(translucent_border(&p.raw))
+                        .bg(p.bg)
                         .overflow_hidden()
                         .flex()
                         .flex_col()
+                        .child(header)
                         .child(search_row)
-                        .child(cols_row),
+                        .when(compact && self.query.is_empty(),|d|d.child(index))
+                        .child(cols_row)
+                        .child(div().flex_shrink_0().flex().items_center().justify_between().border_t_1().border_color(p.border_subtle).px_3().py_2().text_size(px(12.)).text_color(p.text_muted)
+                        .child(self.toast.as_ref().map(|t|t.0.clone()).or_else(||self.rail_hint.clone()).unwrap_or_else(||format!("{} itens",self.filtered_indices.len())))
+                        .child("↑ ↓ Navegar   ↵ Abrir   Esc Fechar")),
                 )
                 .into_any_element()
         };
@@ -1163,27 +1191,14 @@ exec gtk-launch com.t3tools.T3Code"#;
         let scroll = self.all_scroll.clone();
 
         let mut col = div()
-            .w(if compact { px(266.0) } else { px(246.0) })
+            .when(compact,|d|d.flex_1().min_w_0()).when(!compact,|d|d.w(px(246.)))
             .flex_shrink_0()
             .h_full()
             .px(px(6.0))
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(
-                div()
-                    .px(px(8.0))
-                    .pt(px(4.0))
-                    .pb(px(8.0))
-                    .text_size(okami_ui::typeface::text_px(10.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(p.text_muted)
-                    .child(if self.query.is_empty() {
-                        "todos"
-                    } else {
-                        "resultados"
-                    }),
-            );
+            .when(!compact,|d|d.child(div().px_2().py_1().text_size(px(11.)).text_color(p.text_muted).child("Todos")));
 
         if let Some(ans) = calc_res {
             let ans_copy = ans.clone();
@@ -1237,14 +1252,14 @@ exec gtk-launch com.t3tools.T3Code"#;
                 count,
                 cx.processor(|this, range: Range<usize>, _window, cx| {
                     let p = this.palette;
-                    let has_q = !this.query.is_empty();
+
                     let mut rows = Vec::with_capacity(range.len());
                     for vis_idx in range {
                         let Some(&app_idx) = this.filtered_indices.get(vis_idx) else {
                             continue;
                         };
                         let app = &this.all_apps[app_idx];
-                        let is_sel = has_q && vis_idx == this.selected_idx;
+                        let is_sel = vis_idx == this.selected_idx;
                         let id_click = app.id.clone();
                         let id_ctx = app.id.clone();
                         let name_ctx = app.name.clone();
@@ -1291,7 +1306,7 @@ exec gtk-launch com.t3tools.T3Code"#;
                                         cx.notify();
                                     }),
                                 ))
-                                .when(has_q,|d|d.child(div().w(px(30.)).text_size(okami_ui::typeface::text_px(10.)).text_color(p.accent).child(if app.id.starts_with("path:"){app.icon}else{"APP"}))).child(
+                                .child(div().w(px(28.)).text_size(px(14.)).text_color(if is_sel{p.accent}else{p.text_muted}).child(app.icon)).child(
                                     div()
                                         .flex_1()
                                         .overflow_x_hidden()
@@ -2206,7 +2221,7 @@ impl Render for MadoView {
             .relative()
             .w_full()
             .h_full()
-            .bg(rgba(0x00000000))
+            .bg(p.bg).rounded(px(p.card_radius)).border_1().border_color(p.border)
             .text_color(p.text)
             .font_family(p.font_family)
             .overflow_hidden()
@@ -2282,7 +2297,7 @@ pub fn run() {
     let _guard = PidGuard::acquire(mode_tag);
 
     let (win_w, win_h, app_id, title) = match mode {
-        MadoMode::Apps => (WIDE_W, APPS_H, "mado", "mado — Apps"),
+        MadoMode::Apps => (COMPACT_W, APPS_H, "mado", "mado — Apps"),
         MadoMode::Power => (580.0, 230.0, "mado-power", "mado — Energia"),
         MadoMode::Clipboard => (600.0, 490.0, "mado-clip", "mado — Clipboard"),
     };
@@ -2314,4 +2329,28 @@ pub fn run() {
         })
         .detach_and_log_err(cx);
     });
+}
+
+fn erase(text: &mut String, word: bool, all: bool) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let end = if all {
+        0
+    } else if word {
+        text.trim_end().split_word_bound_indices().next_back().map_or(0, |(i,_)| i)
+    } else {
+        text.grapheme_indices(true).next_back().map_or(0, |(i,_)| i)
+    };
+    text.truncate(end);
+}
+
+#[test]
+fn erase_whole_graphemes_and_words() {
+    let mut s = String::from("um dois á👩‍💻");
+    erase(&mut s,false,false);
+    erase(&mut s,false,false);
+    assert_eq!(s,"um dois ");
+    erase(&mut s,true,false);
+    assert_eq!(s,"um ");
+    erase(&mut s,true,true);
+    assert!(s.is_empty());
 }

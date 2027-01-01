@@ -11,3 +11,4 @@ libc.workspace = true
 okami-theme.workspace = true
 okami-core.workspace = true
 okami-ui.workspace = true
+okami-cho = { path = "../okami-cho" }

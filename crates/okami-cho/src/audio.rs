@@ -43,22 +43,30 @@ pub struct AudioSnapshot {
     pub min_quantum: String,
 }
 
-pub fn scan_audio() -> AudioSnapshot {
+pub fn scan_mixer() -> AudioSnapshot {
     let (def_sink, def_source) = read_defaults();
     let sinks = parse_pactl_devices("sinks", &def_sink, false);
     let sources = parse_pactl_devices("sources", &def_source, true);
     let streams = parse_sink_inputs();
-    let cards = parse_cards();
-    let (sample_rate, quantum, min_quantum) = read_pw_settings();
-
     AudioSnapshot {
         sinks,
         sources,
         streams,
+        ..Default::default()
+    }
+}
+
+pub fn scan_audio() -> AudioSnapshot {
+    let mixer = scan_mixer();
+    let cards = parse_cards();
+    let (sample_rate, quantum, min_quantum) = read_pw_settings();
+
+    AudioSnapshot {
         cards,
         sample_rate,
         quantum,
         min_quantum,
+        ..mixer
     }
 }
 
@@ -91,7 +99,11 @@ pub fn toggle_source_mute(name: &str) -> Result<(), String> {
 
 pub fn set_stream_volume(id: u32, pct: u32) -> Result<(), String> {
     let clamped = pct.min(200);
-    run_pactl(&["set-sink-input-volume", &id.to_string(), &format!("{clamped}%")])
+    run_pactl(&[
+        "set-sink-input-volume",
+        &id.to_string(),
+        &format!("{clamped}%"),
+    ])
 }
 
 pub fn toggle_stream_mute(id: u32) -> Result<(), String> {
@@ -113,7 +125,13 @@ pub fn set_pipewire_min_quantum(val: u32) -> Result<String, String> {
         _ => return Err("Valor de quantum fora dos presets seguros".into()),
     };
     let out = Command::new("pw-metadata")
-        .args(["-n", "settings", "0", "clock.min-quantum", &safe.to_string()])
+        .args([
+            "-n",
+            "settings",
+            "0",
+            "clock.min-quantum",
+            &safe.to_string(),
+        ])
         .output()
         .map_err(|e| format!("Falha ao executar pw-metadata: {e}"))?;
     if !out.status.success() {
@@ -178,7 +196,11 @@ pub fn run_pipewire_diagnostics() -> ToolReport {
             ("QUANTUM".into(), q),
             ("MIN-QUANTUM".into(), minq),
         ],
-        output: format!("{}\n\n--- pw-metadata settings ---\n{}", wp.trim(), pw.trim()),
+        output: format!(
+            "{}\n\n--- pw-metadata settings ---\n{}",
+            wp.trim(),
+            pw.trim()
+        ),
     }
 }
 
@@ -221,7 +243,11 @@ fn parse_pactl_devices(kind: &str, default_name: &str, skip_monitors: bool) -> V
         return Vec::new();
     };
     let raw = String::from_utf8_lossy(&out.stdout);
-    let prefix = if kind == "sinks" { "Sink #" } else { "Source #" };
+    let prefix = if kind == "sinks" {
+        "Sink #"
+    } else {
+        "Source #"
+    };
     let mut devs = Vec::new();
 
     for block in raw.split(prefix).skip(1) {
@@ -266,7 +292,11 @@ fn parse_pactl_devices(kind: &str, default_name: &str, skip_monitors: bool) -> V
             state,
         });
     }
-    devs.sort_by(|a, b| b.is_default.cmp(&a.is_default).then_with(|| a.id.cmp(&b.id)));
+    devs.sort_by(|a, b| {
+        b.is_default
+            .cmp(&a.is_default)
+            .then_with(|| a.id.cmp(&b.id))
+    });
     devs
 }
 
@@ -279,6 +309,9 @@ fn parse_sink_inputs() -> Vec<AudioStream> {
         return Vec::new();
     };
     let raw = String::from_utf8_lossy(&out.stdout);
+    streams_from_pactl(&raw)
+}
+fn streams_from_pactl(raw: &str) -> Vec<AudioStream> {
     let mut list = Vec::new();
 
     for block in raw.split("Sink Input #").skip(1) {
@@ -292,6 +325,8 @@ fn parse_sink_inputs() -> Vec<AudioStream> {
         let mut vol = 100u32;
         let mut app_name = String::new();
         let mut media_name = String::new();
+        let mut binary = String::new();
+        let mut node = String::new();
 
         for line in lines {
             let t = line.trim();
@@ -305,12 +340,19 @@ fn parse_sink_inputs() -> Vec<AudioStream> {
                 }
             } else if let Some(v) = t.strip_prefix("application.name = ") {
                 app_name = v.trim().trim_matches('"').to_string();
+            } else if let Some(v) = t.strip_prefix("application.process.binary = ") {
+                binary = v.trim_matches('"').to_owned();
+            } else if let Some(v) = t.strip_prefix("node.name = ") {
+                node = v.trim_matches('"').to_owned();
             } else if let Some(v) = t.strip_prefix("media.name = ") {
                 media_name = v.trim().trim_matches('"').to_string();
             }
         }
         if app_name.is_empty() {
-            app_name = format!("Stream #{id}");
+            app_name = [binary, node, media_name.clone()]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Fluxo #{id}"));
         }
         list.push(AudioStream {
             id,
@@ -393,7 +435,10 @@ fn read_pw_settings() -> (String, String, String) {
     let mut rate = "48000".to_string();
     let mut quantum = "1024".to_string();
     let mut min_q = "32".to_string();
-    if let Ok(out) = Command::new("pw-metadata").args(["-n", "settings"]).output() {
+    if let Ok(out) = Command::new("pw-metadata")
+        .args(["-n", "settings"])
+        .output()
+    {
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             if line.contains("'clock.rate'") {
                 if let Some(v) = extract_quoted_value(line) {
@@ -447,8 +492,26 @@ mod tests {
 
     #[test]
     fn extract_first_percent_parses_pactl_volume_line() {
-        let line = "\tVolume: front-left: 49152 /  75% / -7.50 dB,   front-right: 49152 /  75% / -7.50 dB";
+        let line =
+            "\tVolume: front-left: 49152 /  75% / -7.50 dB,   front-right: 49152 /  75% / -7.50 dB";
         assert_eq!(extract_first_percent(line), Some(75));
         assert_eq!(extract_first_percent("Mute: no"), None);
     }
+}
+
+#[test]
+fn mixer_keeps_independent_streams() {
+    let streams = streams_from_pactl(
+        "Sink Input #17\n node.name = \"Player\"\n Volume: mono: 32768 / 50% / -18 dB\nSink Input #31\n application.name = \"Player\"\n Mute: yes\n",
+    );
+    assert_eq!(streams.len(), 2);
+    assert_eq!(
+        (
+            streams[0].id,
+            streams[0].app_name.as_str(),
+            streams[0].volume_pct
+        ),
+        (17, "Player", 50)
+    );
+    assert_eq!((streams[1].id, streams[1].muted), (31, true));
 }

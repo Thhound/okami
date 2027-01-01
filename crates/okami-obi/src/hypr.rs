@@ -280,44 +280,54 @@ pub fn query_snapshot() -> Option<HyprSnapshot> {
     })
 }
 
-/// Listen to Hyprland `.socket2.sock` event stream (zero CPU when idle!).
+fn is_relevant_wm_event(line: &str) -> bool {
+    let ev = line.split(">>").next().unwrap_or("");
+    matches!(
+        ev,
+        "workspace"
+            | "workspacev2"
+            | "focusedmon"
+            | "focusedmonv2"
+            | "activewindow"
+            | "activewindowv2"
+            | "openwindow"
+            | "closewindow"
+            | "movewindow"
+            | "movewindowv2"
+            | "createworkspace"
+            | "createworkspacev2"
+            | "destroyworkspace"
+            | "destroyworkspacev2"
+            | "activespecial"
+            | "activespecialv2"
+            | "monitoradded"
+            | "monitorremoved"
+            | "renameworkspace"
+    )
+}
+
+/// Listen to compositor `.socket2.sock` / `okami-wm.sock` event stream (zero CPU when idle!).
 pub fn listen_events(on_change: impl Fn() + Send + 'static) {
+    let backend = okami_core::wm::default_backend();
+    let mut delay = Duration::from_millis(250);
     loop {
-        if let Some(dir) = hypr_socket_dir() {
-            let sock = dir.join(".socket2.sock");
+        let sock = backend
+            .event_socket_path()
+            .or_else(|| hypr_socket_dir().map(|d| d.join(".socket2.sock")));
+        if let Some(sock) = sock {
             if let Ok(stream) = UnixStream::connect(&sock) {
                 on_change();
                 let reader = BufReader::new(stream);
                 for line in reader.lines().map_while(Result::ok) {
-                    let ev = line.split(">>").next().unwrap_or("");
-                    if matches!(
-                        ev,
-                        "workspace"
-                            | "workspacev2"
-                            | "focusedmon"
-                            | "focusedmonv2"
-                            | "activewindow"
-                            | "activewindowv2"
-                            | "openwindow"
-                            | "closewindow"
-                            | "movewindow"
-                            | "movewindowv2"
-                            | "createworkspace"
-                            | "createworkspacev2"
-                            | "destroyworkspace"
-                            | "destroyworkspacev2"
-                            | "activespecial"
-                            | "activespecialv2"
-                            | "monitoradded"
-                            | "monitorremoved"
-                            | "renameworkspace"
-                    ) {
+                    delay = Duration::from_millis(250);
+                    if is_relevant_wm_event(&line) {
                         on_change();
                     }
                 }
             }
         }
-        std::thread::sleep(Duration::from_millis(750));
+        std::thread::sleep(delay);
+        delay = (delay * 2).min(Duration::from_secs(8));
     }
 }
 
@@ -558,5 +568,15 @@ mod tests {
         let (b2, p2) = crate::tray::split_sni_service_pub("org.kde.StatusNotifierItem-123-1");
         assert_eq!(b2, "org.kde.StatusNotifierItem-123-1");
         assert_eq!(p2, "/StatusNotifierItem");
+    }
+
+    #[test]
+    fn wm_event_filter_handles_truncated_or_malformed_lines_without_panic() {
+        assert!(is_relevant_wm_event("activewindow>>kitty,terminal"));
+        assert!(is_relevant_wm_event("workspacev2>>3,3"));
+        assert!(!is_relevant_wm_event(""));
+        assert!(!is_relevant_wm_event("truncated_no_sep"));
+        assert!(!is_relevant_wm_event(">>missing_event"));
+        assert!(!is_relevant_wm_event("unknown>>{\"broken\":"));
     }
 }

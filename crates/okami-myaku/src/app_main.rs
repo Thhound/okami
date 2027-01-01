@@ -927,7 +927,7 @@ impl MyakuView {
                     });
                     return;
                 }
-                KillDecision::Execute => {}
+                KillDecision::Execute => {okami_core::diagnostics::record(okami_core::diagnostics::Event::ProcessActionConfirmed,None);}
             }
         } else {
             self.pending_kill = None;
@@ -2144,6 +2144,46 @@ impl MyakuView {
     // =========================================================================
     // TAB 1: RAM (Apps / Processos sub-tabs via A/D)
     // =========================================================================
+    fn diagnosis(&self,cx:&mut Context<Self>)->impl IntoElement {
+        let p=self.palette;
+        let snap=&self.snapshot;
+        let loading=snap.ram_total_gib<=0.;
+        let sustained=sustained_cpu(&snap.cpu_history);
+        let warning=snap.ram_pct>=90. || sustained;
+        let verdict=match (snap.ram_pct>=90.,snap.cpu_pct>=90.) {
+            _ if loading=>"Coletando dados…",
+            (true,true)=>"Memória e CPU em 90% ou mais",
+            (true,false)=>"Memória sob pressão",
+            (false,true) if sustained=>"CPU alta nas últimas 5 leituras",
+            (false,true)=>"Pico de CPU",
+            _=>"CPU e memória abaixo de 90%",
+        };
+        let mut summary=div().flex().flex_col().flex_shrink_0().gap_2().px_3().py_2().bg(p.surface)
+            .border_1().border_color(p.border_subtle).rounded_md();
+        let mut heading=div().flex().items_center().gap_3().text_size(px(12.))
+            .child(div().font_weight(FontWeight::BOLD).text_color(if warning{p.warn}else{p.text}).child(verdict))
+            .child(div().flex_1());
+        if snap.cpu_pct>=90. && snap.ram_pct<90. && let Some(app)=snap.apps.iter().max_by(|a,b|a.cpu_pct.total_cmp(&b.cpu_pct)){
+            heading=heading.child(div().truncate().text_color(p.text_muted).child(format!("Maior uso de CPU{} · {} · {:.1}%",if self.paused{" (pausado)"}else{""},app.display_name,app.cpu_pct)));
+        } else if let Some(app)=snap.apps.iter().max_by_key(|app|app.mem_bytes){
+            heading=heading.child(div().truncate().text_color(p.text_muted).child(format!("Maior uso de RAM{} · {} · {}",if self.paused{" (pausado)"}else{""},app.display_name,fmt_mem(app.mem_bytes))));
+        }
+        summary=summary.child(heading);
+        let mut metrics=div().flex().items_center().gap_3();
+        for (id,title,value,load,tab) in [
+            ("mem","RAM",format!("{:.0}%",snap.ram_pct),Some(snap.ram_pct),MainTab::Ram),
+            ("cpu","CPU",format!("{:.0}%",snap.cpu_pct),Some(snap.cpu_pct),MainTab::Cpu),
+            ("net","Rede",format!("↓ {}  ↑ {}",fmt_rate(snap.net_rx_bps),fmt_rate(snap.net_tx_bps)),None,MainTab::Net),
+        ]{
+            metrics=metrics.child(div().id(id).flex_1().min_w_0().cursor_pointer().rounded_md().p_1().hover(move|s|s.bg(p.hover))
+                .flex().gap_2().items_center().child(div().text_size(px(12.)).text_color(p.text_muted).child(title))
+                .child(div().text_size(px(if load.is_some(){19.}else{12.})).truncate().font_weight(FontWeight::BOLD).child(value))
+                .when_some(load,|d,v|d.child(div().flex_1().child(self.render_bar(v/100.,5.))))
+                .on_click(cx.listener(move|v,_,_,cx|{v.switch_tab(tab,cx);cx.notify();})));
+        }
+        summary.child(metrics)
+    }
+
     fn render_ram_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let snap = &self.snapshot;
@@ -2168,92 +2208,12 @@ impl MyakuView {
                     .px(px(14.0))
                     .py(px(10.0))
                     .overflow_hidden()
-                    // Compact RAM + zram strip (no GPU/CPU/Net clutter!)
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .bg(p.surface)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .rounded(px(p.radius))
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(okami_ui::typeface::text_px(11.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.text)
-                                                    .child(format!(
-                                                        "RAM · {:.2} / {:.1} GiB ({:.0}%)",
-                                                        snap.ram_used_gib,
-                                                        snap.ram_total_gib,
-                                                        snap.ram_pct
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(okami_ui::typeface::text_px(10.5))
-                                                    .text_color(p.text_muted)
-                                                    .child(format!(
-                                                        "cache {:.2} GiB",
-                                                        snap.ram_cached_gib
-                                                    )),
-                                            ),
-                                    )
-                                    .child(self.render_bar(snap.ram_pct / 100.0, 6.0)),
-                            )
-                            .child(
-                                div()
-                                    .w(px(260.0))
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(4.0))
-                                    .bg(p.surface)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .rounded(px(p.radius))
-                                    .px(px(10.0))
-                                    .py(px(7.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .flex_row()
-                                            .justify_between()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .text_size(okami_ui::typeface::text_px(11.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(p.text)
-                                                    .child("zram"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(okami_ui::typeface::text_px(10.5))
-                                                    .text_color(p.text_muted)
-                                                    .child(format!(
-                                                        "{:.2} / {:.1} GiB",
-                                                        snap.swap_used_gib, snap.swap_total_gib
-                                                    )),
-                                            ),
-                                    )
-                                    .child(self.render_bar(snap.swap_pct / 100.0, 6.0)),
-                            ),
-                    )
+                    .child(div().flex_shrink_0().flex().items_center().gap_3().text_size(px(12.)).text_color(p.text_muted)
+                        .child(format!("RAM  {:.1} / {:.1} GiB",snap.ram_used_gib,snap.ram_total_gib))
+                        .child(format!("Cache  {:.1} GiB",snap.ram_cached_gib))
+                        .child(div().flex_1())
+                        .child(format!("Swap  {:.1} / {:.1} GiB",snap.swap_used_gib,snap.swap_total_gib))
+                        .child(div().w(px(96.)).child(self.render_bar(snap.swap_pct/100.,5.))))
                     // Sub-tabs (Apps / Processos via A/D) + Search + optional Meus/Todos
                     .child(
                         div()
@@ -3675,8 +3635,8 @@ impl Render for MyakuView {
                 .gap(px(5.0))
                 .px(px(10.0))
                 .py(px(3.5))
-                .rounded(px(99.0))
-                .bg(if active { p.accent } else { p.surface })
+                .rounded_md()
+                .bg(if active { p.selected } else { p.surface })
                 .when(!active, |el| {
                     el.hover(move |s| s.bg(p.hover).text_color(p.text))
                 })
@@ -3688,7 +3648,7 @@ impl Render for MyakuView {
                     div()
                         .text_size(okami_ui::typeface::text_px(9.5))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(if active { p.accent_fg } else { p.text_muted })
+                        .text_color(if active { p.text } else { p.text_muted })
                         .child(key_num),
                 )
                 .child(
@@ -3699,7 +3659,7 @@ impl Render for MyakuView {
                         } else {
                             FontWeight::MEDIUM
                         })
-                        .text_color(if active { p.accent_fg } else { p.text_muted })
+                        .text_color(if active { p.text } else { p.text_muted })
                         .child(label),
                 )
         };
@@ -3720,7 +3680,7 @@ impl Render for MyakuView {
             .border_color(p.border_subtle)
             .rounded(px(p.card_radius))
             .overflow_hidden()
-            // --- ARDIA TOP CHROME (p.rail + top-left app brand badge + pill tabs) ---
+
             .child(
                 div()
                     .w_full()
@@ -3747,7 +3707,7 @@ impl Render for MyakuView {
                                     .bg(p.surface)
                                     .border_1()
                                     .border_color(p.border_subtle)
-                                    .rounded(px(99.0))
+                                    .rounded_md()
                                     .child(tab_btn("tab-ram", "1", "RAM", MainTab::Ram, cx))
                                     .child(tab_btn("tab-cpu", "2", "CPU / GPU", MainTab::Cpu, cx))
                                     .child(tab_btn("tab-net", "3", "Rede", MainTab::Net, cx))
@@ -3767,7 +3727,7 @@ impl Render for MyakuView {
                                     .bg(p.surface)
                                     .border_1()
                                     .border_color(p.border_subtle)
-                                    .rounded(px(99.0))
+                                    .rounded_md()
                                     .px(px(9.0))
                                     .py(px(3.0))
                                     .child(format!("󰅐 {}", fmt_uptime(self.snapshot.uptime_secs))),
@@ -3780,7 +3740,7 @@ impl Render for MyakuView {
                                         .text_size(okami_ui::typeface::text_px(10.5))
                                         .px(px(10.0))
                                         .py(px(3.0))
-                                        .rounded(px(99.0))
+                                        .rounded_md()
                                         .border_1()
                                         .border_color(if self.paused {
                                             p.accent
@@ -3812,7 +3772,7 @@ impl Render for MyakuView {
                                     .font_weight(FontWeight::BOLD)
                                     .px(px(9.0))
                                     .py(px(2.0))
-                                    .rounded(px(99.0))
+                                    .rounded_md()
                                     .bg(p.surface)
                                     .border_1()
                                     .border_color(p.border_subtle)
@@ -3825,7 +3785,7 @@ impl Render for MyakuView {
                             ),
                     ),
             )
-            // --- ARDIA FLOATING CONTENT CARD (p.bg + p.card_radius + p.border_subtle) ---
+            .child(self.diagnosis(cx))
             .child(
                 div()
                     .flex_1()
@@ -4141,4 +4101,31 @@ mod tests {
         }
         assert!(anim.peaks[NET_METER_BINS - 1] > anim.display[NET_METER_BINS - 1]);
     }
+}
+
+fn sustained_cpu(samples: &[f32]) -> bool {
+    samples.len() >= 5 && samples.iter().rev().take(5).all(|v| *v >= 90.)
+}
+#[test]
+fn cpu_warning_requires_five_recent_samples() {
+    assert!(!sustained_cpu(&[100.;4]));
+    assert!(!sustained_cpu(&[100.,100.,89.,100.,100.,100.]));
+    assert!(sustained_cpu(&[0.,90.,91.,92.,99.,100.]));
+}
+
+#[test]
+#[ignore = "Run with OKAMI_BUSY_CORE set to the index of a temporarily busy CPU"]
+fn live_core_warning() {
+    let core: usize = std::env::var("OKAMI_BUSY_CORE").unwrap().parse().unwrap();
+    let mut collector = SystemCollector::new();
+    let mut samples = Vec::new();
+    for _ in 0..12 {
+        let snap = collector.sample();
+        samples.push(snap.cpu_per_core[core]);
+        if sustained_cpu(&samples) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+    }
+    panic!("CPU samples: {samples:?}");
 }

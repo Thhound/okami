@@ -30,7 +30,7 @@ use crate::protocol::{
 
 const TOAST_W: f32 = 312.0;
 const MAX_VISIBLE_TOASTS: usize = 4;
-const CENTER_W: f32 = 356.0;
+const CENTER_W: f32 = 376.0;
 const CENTER_H: f32 = 540.0;
 const TOP_MARGIN: f32 = 8.0;
 const RIGHT_MARGIN: f32 = 10.0;
@@ -306,7 +306,7 @@ impl Render for ToastsView {
                 0.0
             };
 
-            let paused = self.hovered==Some(id);
+            let paused = self.snapshot.timers_paused && self.hovered==Some(id);
             let mut card = div()
                 .id(("toast-card", id as usize))
                 .on_hover(cx.listener(move|this,hover:&bool,_,cx|{
@@ -644,6 +644,7 @@ impl Render for ToastsView {
 // =============================================================================
 
 struct CenterView {
+    popup_size: okami_ui::PopupSize,
     focus_handle: FocusHandle,
     snapshot: UiSnapshot,
     link: DaemonLink,
@@ -699,6 +700,7 @@ impl CenterView {
 
         Self {
             focus_handle,
+            popup_size: Default::default(),
             snapshot,
             link,
             palette,
@@ -740,11 +742,13 @@ impl CenterView {
     fn handle_key_down(
         &mut self,
         ev: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = ev.keystroke.key.to_lowercase();
         match key.as_str() {
+            "tab" if ev.keystroke.modifiers.shift => window.focus_prev(cx),
+            "tab" => window.focus_next(cx),
             "escape" | "q" => {
                 self.link.send(&ClientCommand::CloseCenter);
             }
@@ -761,7 +765,8 @@ impl CenterView {
 }
 
 impl Render for CenterView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.popup_size.fit(window, cx, (CENTER_W,CENTER_H), (20.,16.));
         self.sync_palette();
         let p = self.palette;
         let ctrl_r = (p.radius - 1.0).max(4.0);
@@ -855,9 +860,9 @@ impl Render for CenterView {
                             )
                             .child(
                                 div()
-                                    .id(("hist-del", id as usize))
-                                    .w(px(18.0))
-                                    .h(px(18.0))
+                                    .id(("hist-del", id as usize)).tab_index(0).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center().focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
+                                    .w(px(40.0))
+                                    .h(px(40.0))
                                     .rounded(px(ctrl_r))
                                     .flex_shrink_0()
                                     .flex()
@@ -907,7 +912,7 @@ impl Render for CenterView {
                         let otp_c = otp.clone();
                         act_row = act_row.child(
                             div()
-                                .id(("hist-otp", id as usize))
+                                .id(("hist-otp", id as usize)).tab_index(0).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center().focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                 .px(px(8.0))
                                 .py(px(2.0))
                                 .rounded(px(99.0))
@@ -929,7 +934,7 @@ impl Render for CenterView {
                         let akey = act.key.clone();
                         act_row = act_row.child(
                             div()
-                                .id(("hist-act", (id as usize) * 16 + ai))
+                                .id(("hist-act", (id as usize) * 16 + ai)).tab_index(0).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center().focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                 .px(px(7.0))
                                 .py(px(2.0))
                                 .rounded(px(ctrl_r))
@@ -958,7 +963,7 @@ impl Render for CenterView {
                 let item_bg: Hsla = if is_crit {
                     with_alpha(p.danger_bg, 0.78)
                 } else {
-                    translucent_surface(&p)
+                    with_alpha(p.surface, 0.98)
                 };
                 let item_border: Hsla = if is_crit {
                     with_alpha(p.danger, 0.85)
@@ -968,7 +973,7 @@ impl Render for CenterView {
 
                 list = list.child(
                     div()
-                        .w_full()
+                        .w_full().flex_shrink_0()
                         .rounded(px(p.radius))
                         .bg(item_bg)
                         .border_1()
@@ -1005,7 +1010,7 @@ impl Render for CenterView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
-            .bg(rgba(0x00000000))
+            .bg(with_alpha(p.bg,0.96))
             .border_1()
             .border_color(translucent_border(&p))
             .rounded(px(p.card_radius))
@@ -1077,7 +1082,7 @@ impl Render for CenterView {
                             )
                             .child(
                                 div()
-                                    .id("center-close-btn")
+                                    .id("center-close-btn").tab_index(0).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center().focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .w(px(24.0))
                                     .h(px(24.0))
                                     .rounded(px(p.radius))
@@ -1129,7 +1134,7 @@ impl Render for CenterView {
                                     .gap(px(6.0))
                                     .child(
                                         div()
-                                            .id("center-dnd-btn")
+                                            .id("center-dnd-btn").tab_index(0).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center().focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                             .px(px(9.0))
                                             .py(px(3.5))
                                             .rounded(px(p.radius))
@@ -1166,7 +1171,7 @@ impl Render for CenterView {
                                     )
                                     .child(
                                         div()
-                                            .id("center-clear-btn")
+                                            .id("center-clear-btn").tab_index(0).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center().focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                             .px(px(9.0))
                                             .py(px(3.5))
                                             .rounded(px(p.radius))
@@ -1233,7 +1238,7 @@ impl Render for CenterView {
                                                 .map(|(ms, label)| {
                                                     let active = cur_timeout == ms;
                                                     div()
-                                                        .id(("center-timeout", ms as usize))
+                                                        .id(("center-timeout", ms as usize)).tab_index(0).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center().focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                                         .px(px(7.0))
                                                         .py(px(2.0))
                                                         .rounded(px(99.0))

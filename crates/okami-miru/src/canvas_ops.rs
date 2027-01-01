@@ -211,9 +211,64 @@ pub fn scan_sibling_images(path: &Path) -> (Vec<PathBuf>, usize) {
     (imgs, 0)
 }
 
+/// Bounded `±1` neighbor cache (at most 3 decoded images: previous, current, next).
+/// Any image outside `[idx-1 ..= idx+1]` is immediately dropped to free memory.
+#[derive(Default)]
+pub struct NeighborCache {
+    entries: std::collections::HashMap<PathBuf, (RgbaImage, u64)>,
+}
+
+impl NeighborCache {
+    pub fn get(&self, path: &Path) -> Option<&(RgbaImage, u64)> {
+        self.entries.get(path)
+    }
+
+    pub fn insert(&mut self, path: PathBuf, img: RgbaImage, size: u64) {
+        self.entries.insert(path, (img, size));
+    }
+
+    pub fn retain_window(&mut self, siblings: &[PathBuf], idx: usize) {
+        let mut keep = std::collections::HashSet::with_capacity(3);
+        if let Some(cur) = siblings.get(idx) {
+            keep.insert(cur.clone());
+        }
+        if idx > 0 {
+            if let Some(prev) = siblings.get(idx - 1) {
+                keep.insert(prev.clone());
+            }
+        }
+        if let Some(next) = siblings.get(idx + 1) {
+            keep.insert(next.clone());
+        }
+        self.entries.retain(|k, _| keep.contains(k));
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 pub fn load_rgba_image(path: &Path) -> Result<(RgbaImage, u64), String> {
     let size_bytes = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    let dyn_img = image::open(path).map_err(|e| format!("Falha ao abrir imagem: {e}"))?;
+    use image::ImageDecoder;
+    let mut reader = image::ImageReader::open(path).map_err(|e| e.to_string())?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(32768);
+    limits.max_image_height = Some(32768);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|e| e.to_string())?;
+    let (w, h) = decoder.dimensions();
+    if u64::from(w) * u64::from(h) > 32 * 1024 * 1024 || decoder.total_bytes() > 256 * 1024 * 1024 {
+        return Err("Imagem excede o limite de memória do Miru".into());
+    }
+    let orientation = decoder.orientation().map_err(|e| e.to_string())?;
+    let mut dyn_img = image::DynamicImage::from_decoder(decoder).map_err(|e| e.to_string())?;
+    dyn_img.apply_orientation(orientation);
     Ok((dyn_img.into_rgba8(), size_bytes))
 }
 
@@ -375,8 +430,9 @@ pub fn apply_as_wallpaper(path: &Path) -> Result<String, String> {
 }
 
 pub fn move_file_to_trash(src: &Path) -> Result<(), String> {
-    let path = std::path::absolute(src).map_err(|e|e.to_string())?;
-    crate::shared_files::move_to_trash_tracked(&[path]).map(|_|()).map_err(|e|e.to_string())
+    crate::trash::move_to_trash(src)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 pub fn fmt_size(b: u64) -> String {
@@ -697,7 +753,139 @@ mod tests {
         move_file_to_trash(Path::new("link.png")).unwrap();
         assert_eq!(fs::read("original.png").unwrap(),b"original");
         assert!(!Path::new("link.png").is_symlink());
-        crate::shared_files::restore_from_trash(&["link.png".to_string()]).unwrap();
+        crate::trash::restore_from_trash(&["link.png".to_string()]).unwrap();
         assert_eq!(fs::read_link("link.png").unwrap(),Path::new("original.png"));
     }
+
+    #[test]
+    fn pixelate_censor_destroys_pixels_and_exports_atomically() {
+        let dir = std::env::temp_dir().join(format!("miru-export-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // High-contrast checkerboard image representing sensitive details
+        let base = RgbaImage::from_fn(64, 64, |x, y| {
+            if (x + y) % 2 == 0 {
+                image::Rgba([255, 0, 0, 255])
+            } else {
+                image::Rgba([0, 0, 255, 255])
+            }
+        });
+        let censor = Annotation::Pixelate {
+            x0: 8.0,
+            y0: 8.0,
+            x1: 56.0,
+            y1: 56.0,
+            block: 12,
+        };
+        let rendered = render_annotated_rgba(&base, 0, &[censor], None);
+        // Adjacent pixels inside a 12x12 block must now be identical (original checkerboard destroyed)
+        let p0 = *rendered.get_pixel(12, 12);
+        let p1 = *rendered.get_pixel(13, 12);
+        assert_eq!(p0, p1);
+        assert_ne!(p0, image::Rgba([255, 0, 0, 255]));
+        assert_ne!(p0, image::Rgba([0, 0, 255, 255]));
+
+        for (fmt, ext) in [("png", "png"), ("jpeg", "jpg"), ("webp", "webp")] {
+            let bytes = encode_image(&rendered, fmt).expect("encode");
+            let out = dir.join(format!("censor.{ext}"));
+            okami_core::atomic::write_atomic(&out, &bytes).expect("atomic write");
+            let decoded = image::open(&out).expect("decode exported").to_rgba8();
+            assert_eq!(decoded.dimensions(), (64, 64));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_redo_stack_restores_exact_rendered_state() {
+        let base = RgbaImage::from_pixel(48, 48, image::Rgba([20, 20, 20, 255]));
+        let a1 = Annotation::Rect {
+            x0: 4.0,
+            y0: 4.0,
+            x1: 20.0,
+            y1: 20.0,
+            color: DrawColor::Red.rgba(),
+            thickness: 2.0,
+        };
+        let a2 = Annotation::Arrow {
+            x0: 10.0,
+            y0: 10.0,
+            x1: 40.0,
+            y1: 40.0,
+            color: DrawColor::Yellow.rgba(),
+            thickness: 2.0,
+        };
+        let mut active = vec![a1.clone(), a2.clone()];
+        let mut redo = Vec::new();
+        let before_undo = render_annotated_rgba(&base, 0, &active, None);
+
+        // Undo
+        let popped = active.pop().unwrap();
+        redo.push(popped);
+        let after_undo = render_annotated_rgba(&base, 0, &active, None);
+        assert_ne!(after_undo.as_raw(), before_undo.as_raw());
+
+        // Redo restores exact pixels
+        active.push(redo.pop().unwrap());
+        let after_redo = render_annotated_rgba(&base, 0, &active, None);
+        assert_eq!(after_redo.as_raw(), before_undo.as_raw());
+    }
+
+    #[test]
+    fn neighbor_cache_retains_only_plus_minus_one_window() {
+        let siblings: Vec<PathBuf> = (0..10).map(|i| PathBuf::from(format!("/img/{i}.png"))).collect();
+        let mut cache = NeighborCache::default();
+        for (idx, path) in siblings.iter().enumerate() {
+            cache.insert(path.clone(), RgbaImage::new(4, 4), 64);
+            cache.retain_window(&siblings, idx);
+            assert!(cache.len() <= 3, "cache exceeded ±1 window at idx={idx}");
+            assert!(cache.get(path).is_some());
+        }
+        assert!(cache.get(&siblings[0]).is_none());
+        assert!(cache.get(&siblings[8]).is_some());
+        assert!(cache.get(&siblings[9]).is_some());
+    }
+}
+
+#[test]
+fn rejects_oversized_or_truncated_pnm() {
+    let path = std::env::temp_dir().join(format!("miru-limit-{}.ppm",std::process::id()));
+    for header in ["P6\n8000 8000\n255\n","P6\n2 2\n255\n"] {
+        std::fs::write(&path,header).unwrap();
+        assert!(load_rgba_image(&path).is_err());
+    }
+    std::fs::write(&path,b"P6\n1 1\n255\nabc").unwrap();
+    assert_eq!(load_rgba_image(&path).unwrap().0.dimensions(),(1,1));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn jpeg_exif_all_orientations() {
+    let path = std::env::temp_dir().join(format!("miru-exif-{}.jpg", std::process::id()));
+    let img = image::RgbImage::from_fn(32, 16, |x, y| {
+        image::Rgb([if x < 16 { 0 } else { 255 }, if y < 8 { 0 } else { 255 }, 0])
+    });
+    let mut jpg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 100)
+        .encode_image(&img).unwrap();
+    // Number the source corners by their red and green channels.
+    let corners = [[0,1,2,3],[1,0,3,2],[3,2,1,0],[2,3,0,1],
+                   [0,2,1,3],[2,0,3,1],[3,1,2,0],[1,3,0,2]];
+    for (i, expected) in corners.iter().enumerate() {
+        let mut bytes = jpg[..2].to_vec();
+        bytes.extend_from_slice(b"\xff\xe1\x00\x22Exif\0\0II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0");
+        bytes.extend_from_slice(&[i as u8 + 1,0,0,0,0,0,0,0]);
+        bytes.extend_from_slice(&jpg[2..]);
+        std::fs::write(&path, bytes).unwrap();
+        let (rgba, _) = load_rgba_image(&path).unwrap();
+        let (w,h) = rgba.dimensions();
+        assert_eq!((w,h), if i < 4 {(32,16)} else {(16,32)});
+        let actual = [(0,0),(w-1,0),(0,h-1),(w-1,h-1)].map(|(x,y)| {
+            let p = rgba.get_pixel(x,y);
+            u8::from(p[0]>127) + 2*u8::from(p[1]>127)
+        });
+        assert_eq!(&actual, expected, "orientation {}", i+1);
+    }
+    std::fs::remove_file(path).unwrap();
 }

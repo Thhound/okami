@@ -257,7 +257,8 @@ impl BatchRenameForm {
                         old_name.clone()
                     } else if self.preserve_ext {
                         let (stem, ext) = split_stem_ext(&old_name, is_dir);
-                        let replaced = replace_text(stem, &self.find, &self.replace, self.case_sensitive);
+                        let replaced =
+                            replace_text(stem, &self.find, &self.replace, self.case_sensitive);
                         format!("{replaced}{ext}")
                     } else {
                         replace_text(&old_name, &self.find, &self.replace, self.case_sensitive)
@@ -284,7 +285,9 @@ impl BatchRenameForm {
                 .map(|p| p.join(&new_name))
                 .unwrap_or_else(|| PathBuf::from(&new_name));
             let changed = dst != *src;
-            let conflict = validate_new_name(&new_name).err().map(ConflictKind::InvalidName);
+            let conflict = validate_new_name(&new_name)
+                .err()
+                .map(ConflictKind::InvalidName);
 
             entries.push(BatchRenameEntry {
                 src: src.clone(),
@@ -322,7 +325,8 @@ impl BatchRenameForm {
                     entry.conflict = Some(ConflictKind::NestedInsideRenamedDir);
                     continue;
                 }
-                if !moving_sources.contains(&entry.dst) && fs::symlink_metadata(&entry.dst).is_ok() {
+                if !moving_sources.contains(&entry.dst) && fs::symlink_metadata(&entry.dst).is_ok()
+                {
                     entry.conflict = Some(ConflictKind::AlreadyExists);
                 }
             }
@@ -541,6 +545,50 @@ pub fn undo_batch_rename(pairs: &[(PathBuf, PathBuf)]) -> Result<usize, String> 
     Ok(rev_pairs.len())
 }
 
+fn rollback(staged: &[(&Path, PathBuf, &Path)], committed: usize, mut error: String) -> String {
+    let mut stranded = std::collections::HashSet::new();
+    for (index, (original, tmp, dst)) in staged[..committed].iter().enumerate().rev() {
+        if let Err(e) = rename_no_replace(dst, tmp) {
+            stranded.insert(index);
+            error.push_str(&format!(
+                "\nReversão incompleta: {} → {} ({e})",
+                dst.display(),
+                original.display()
+            ));
+        }
+    }
+    for (index, (original, tmp, _)) in staged.iter().enumerate().rev() {
+        if stranded.contains(&index) {
+            continue;
+        }
+        if let Err(e) = rename_no_replace(tmp, original) {
+            error.push_str(&format!(
+                "\nReversão incompleta: {} → {} ({e})",
+                tmp.display(),
+                original.display()
+            ));
+        }
+    }
+    error
+}
+
+#[test]
+fn rollback_reports_stranded_destination_without_moving_foreign_temp() {
+    let root = std::env::temp_dir().join(format!("tana-test-rollback-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let src = root.join("src");
+    let tmp = root.join("tmp");
+    let dst = root.join("dst");
+    std::fs::write(&tmp, b"foreign").unwrap();
+    std::fs::write(&dst, b"original").unwrap();
+    let message = rollback(&[(&src, tmp.clone(), &dst)], 1, "falha".into());
+    assert!(message.contains("Reversão incompleta"));
+    assert!(!src.exists());
+    assert_eq!(std::fs::read(tmp).unwrap(), b"foreign");
+    assert_eq!(std::fs::read(dst).unwrap(), b"original");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 fn execute_two_phase_renames(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String> {
     let mut staged: Vec<(&Path, PathBuf, &Path)> = Vec::with_capacity(pairs.len());
 
@@ -549,10 +597,7 @@ fn execute_two_phase_renames(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String>
         match stage_to_temp(src) {
             Ok(tmp) => staged.push((src.as_path(), tmp, dst.as_path())),
             Err(err) => {
-                for (orig_src, tmp, _) in staged.iter().rev() {
-                    let _ = rename_no_replace(tmp, orig_src);
-                }
-                return Err(err);
+                return Err(rollback(&staged, 0, err));
             }
         }
     }
@@ -563,13 +608,11 @@ fn execute_two_phase_renames(pairs: &[(PathBuf, PathBuf)]) -> Result<(), String>
         match rename_no_replace(tmp, dst) {
             Ok(()) => committed = idx + 1,
             Err(e) => {
-                for i in (0..committed).rev() {
-                    let _ = rename_no_replace(staged[i].2, &staged[i].1);
-                }
-                for (orig_src, tmp, _) in staged.iter().rev() {
-                    let _ = rename_no_replace(tmp, orig_src);
-                }
-                return Err(format!("Erro ao renomear para {}: {e}", dst.display()));
+                return Err(rollback(
+                    &staged,
+                    committed,
+                    format!("Erro ao renomear para {}: {e}", dst.display()),
+                ));
             }
         }
     }

@@ -100,6 +100,25 @@ pub fn toggle(d: Device) -> Result<(), String> {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
     }
 }
+pub fn stop_discovery() {
+    if !std::path::Path::new("/sys/class/bluetooth").exists() {
+        return;
+    }
+    for d in scan().into_iter().filter(|d| d.adapter && d.connected) {
+        let _ = Command::new("busctl")
+            .args([
+                "--system",
+                "--timeout=2s",
+                "call",
+                "org.bluez",
+                &d.path,
+                "org.bluez.Adapter1",
+                "StopDiscovery",
+            ])
+            .output();
+    }
+}
+
 #[test]
 fn bluez_objects() {
     let v=parse(br#"{"data":[{"/org/bluez/hci3":{"org.bluez.Adapter1":{"Powered":{"data":true}}},"/org/bluez/hci3/dev_A":{"org.bluez.Device1":{"Paired":{"data":true},"Alias":{"data":"Headset"}}},"/org/bluez/hci3/dev_B":{"org.bluez.Device1":{}}}]}"#);

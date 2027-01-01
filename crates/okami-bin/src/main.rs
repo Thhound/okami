@@ -21,7 +21,7 @@ fn print_usage() {
          Uso:\n\
            okami <app> [argumentos...]   Abre um dos 10 aplicativos\n\
            okami list                    Lista apps e temas ativos\n\
-           okami theme                   Lista os 11 temas e overrides ativos\n\
+           okami theme                   Lista os 15 temas e overrides ativos\n\
            okami theme <id>              Aplica tema global\n\
            okami theme <id> --app <app>  Aplica tema exclusivo para um app (ou 'global' para limpar)\n\
          \n\
@@ -95,6 +95,17 @@ fn handle_theme_cli(args: &[String]) {
 }
 
 fn dispatch(app: AppId) {
+    // Linux comm is per thread. Set it before spawning any workers.
+    #[cfg(target_os = "linux")]
+    {
+        let role = match app {
+            AppId::Suzu if std::env::args().any(|s| s == "--ui") => "suzu-ui",
+            AppId::Tana if std::env::args().any(|s| s == "--file-manager-service") => "tana-service",
+            _ => app.key(),
+        };
+        let _ = std::fs::write("/proc/thread-self/comm", role);
+    }
+    let _diagnostics = okami_core::diagnostics::start(app);
     match app {
         AppId::Obi => okami_obi::run(),
         AppId::Suzu => okami_suzu::run(),

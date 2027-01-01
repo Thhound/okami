@@ -661,8 +661,7 @@ impl SystemCollector {
     }
 }
 
-pub fn read_process_start_time(pid: i32) -> Option<u64> {
-    let stat_raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+pub fn parse_proc_stat_start_time(stat_raw: &str) -> Option<u64> {
     let open_paren = stat_raw.find('(')?;
     let close_paren = stat_raw.rfind(')')?;
     if close_paren <= open_paren {
@@ -671,6 +670,11 @@ pub fn read_process_start_time(pid: i32) -> Option<u64> {
     let rest = stat_raw.get(close_paren + 2..)?;
     let fields: Vec<&str> = rest.split_whitespace().collect();
     fields.get(19)?.parse::<u64>().ok()
+}
+
+pub fn read_process_start_time(pid: i32) -> Option<u64> {
+    let stat_raw = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    parse_proc_stat_start_time(&stat_raw)
 }
 
 pub fn verify_process_identity(id: ProcessIdentity) -> Result<(), String> {
@@ -1127,6 +1131,10 @@ fn read_meminfo(snap: &mut SystemSnapshot) {
     let Ok(raw) = fs::read_to_string("/proc/meminfo") else {
         return;
     };
+    parse_meminfo(&raw, snap);
+}
+
+fn parse_meminfo(raw: &str, snap: &mut SystemSnapshot) {
     let mut mem_total = 0u64;
     let mut mem_avail = 0u64;
     let mut cached = 0u64;
@@ -1726,9 +1734,13 @@ fn find_gpu_dir() -> Option<PathBuf> {
             }
         }
     }
+    find_gpu_dir_in(Path::new("/sys/class/drm"))
+}
+
+fn find_gpu_dir_in(drm_root: &Path) -> Option<PathBuf> {
     let mut best: Option<PathBuf> = None;
     let mut best_vram = 0u64;
-    if let Ok(entries) = fs::read_dir("/sys/class/drm") {
+    if let Ok(entries) = fs::read_dir(drm_root) {
         for e in entries.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if !name.starts_with("card") || name.contains('-') {
@@ -2106,5 +2118,73 @@ Pss_Anon:           3000 kB
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_proc_stat_handles_spaces_and_nested_parens() {
+        let stat_spaces = "4242 (Web Content) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20";
+        assert_eq!(parse_proc_stat_start_time(stat_spaces), Some(987654));
+
+        let stat_nested = "9999 (foo (bar) baz) R 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 123456 20";
+        assert_eq!(parse_proc_stat_start_time(stat_nested), Some(123456));
+
+        assert_eq!(parse_proc_stat_start_time("malformed"), None);
+    }
+
+    #[test]
+    fn parse_meminfo_no_underflow_when_available_exceeds_total() {
+        let mut snap = SystemSnapshot::default();
+        parse_meminfo(
+            "MemTotal: 1000 kB\nMemAvailable: 5000 kB\nSwapTotal: 100 kB\nSwapFree: 900 kB\n",
+            &mut snap,
+        );
+        assert_eq!(snap.ram_used_gib, 0.0);
+        assert_eq!(snap.ram_pct, 0.0);
+        assert_eq!(snap.swap_used_gib, 0.0);
+        assert_eq!(snap.swap_pct, 0.0);
+    }
+
+    #[test]
+    fn gpu_and_hwmon_discovery_in_temp_sysfs_no_panic() {
+        let dir = std::env::temp_dir().join(format!("myaku-test-sysfs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+
+        assert!(find_gpu_dir_in(&dir.join("missing")).is_none());
+
+        let dev = dir.join("drm/card1/device");
+        let hw = dev.join("hwmon/hwmon3");
+        fs::create_dir_all(&hw).unwrap();
+        fs::write(dev.join("gpu_busy_percent"), "").unwrap();
+        fs::write(dev.join("mem_info_vram_total"), "invalid").unwrap();
+
+        let found = find_gpu_dir_in(&dir.join("drm")).unwrap();
+        assert_eq!(found, dev);
+        let (t1, pwr, fan, _, _) = find_gpu_hwmon(Some(&found));
+        assert!(t1.is_none());
+        assert!(pwr.is_none());
+        assert!(fan.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_process_identity_rejects_recycled_pid() {
+        let mut child = std::process::Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = child.id() as i32;
+        let real_start = read_process_start_time(pid).expect("child start_time");
+        assert!(
+            verify_process_identity(ProcessIdentity {
+                pid,
+                start_time: real_start,
+            })
+            .is_ok()
+        );
+        let stale = verify_process_identity(ProcessIdentity {
+            pid,
+            start_time: real_start.wrapping_add(1),
+        });
+        assert!(stale.is_err());
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

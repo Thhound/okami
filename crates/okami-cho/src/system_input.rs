@@ -219,19 +219,10 @@ impl InputSettings {
         let hypr_dir = PathBuf::from(&home).join(".config/hypr");
         let lua_body = self.write_files_to(&hypr_dir)?;
 
-        let eval_ok = Command::new("hyprctl")
-            .args(["eval", &lua_body])
-            .output()
-            .ok()
-            .map(|o| {
-                o.status.success()
-                    && String::from_utf8_lossy(&o.stdout).trim().eq_ignore_ascii_case("ok")
-            })
-            .unwrap_or(false);
+        let backend = okami_core::wm::default_backend();
+        let eval_ok = backend.eval_config(&lua_body).is_ok();
         if !eval_ok {
-            let _ = Command::new("hyprctl")
-                .args(["reload", "config-only"])
-                .output();
+            let _ = backend.reload_config();
         }
         Ok("✓ Configurações de mouse e teclado salvas".into())
     }

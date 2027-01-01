@@ -12,12 +12,6 @@ impl Palette {
         Self(UiPalette::for_app(AppId::Tana))
     }
 
-    /// Alias de compatibilidade com chamadas legadas.
-    #[allow(dead_code)]
-    pub fn manga() -> Self {
-        Self::current()
-    }
-
     pub fn current_signature() -> u64 {
         UiPalette::current_signature()
     }

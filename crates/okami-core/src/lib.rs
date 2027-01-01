@@ -1,10 +1,12 @@
 //! Okami Core — núcleo compartilhado (Rust + Lua 5.4 embutida via `mlua`) sem dependência de GPUI.
 
 pub mod atomic;
+pub mod diagnostics;
 pub mod celular;
 pub mod hypr;
 pub mod instance;
 pub mod lua_config;
+pub mod wm;
 
 pub use okami_theme::{AppId, ThemePolarity, ThemeRegistry, ThemeSpec, builtin_themes};
 

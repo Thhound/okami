@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mlua::{Lua, Table, Value};
-use okami_theme::{AppId, ThemePolarity, ThemeRegistry, ThemeSpec, builtin_themes, normalize_legacy_id};
+use okami_theme::{AppId, ThemePolarity, ThemeRegistry, ThemeSpec, builtin_themes};
 
 use crate::atomic::write_atomic_str;
 
@@ -36,7 +36,11 @@ pub fn legacy_manga_theme_path() -> PathBuf {
 /// Assinatura barata (mtime+tamanho) para detectar mudanças ao vivo nos arquivos Lua/tema.
 pub fn theme_signature() -> u64 {
     let mut acc = 1469598103934665603u64;
-    for p in [init_lua_path(), overrides_lua_path(), legacy_manga_theme_path()] {
+    for p in [
+        init_lua_path(),
+        overrides_lua_path(),
+        legacy_manga_theme_path(),
+    ] {
         if let Ok(md) = fs::metadata(&p) {
             let mtime = md
                 .modified()
@@ -91,32 +95,73 @@ fn parse_custom_theme_table(tbl: &Table) -> Option<ThemeSpec> {
     base.polarity = polarity;
 
     let color_field = |k: &str| tbl.get::<Value>(k).ok().and_then(|v| parse_color_value(&v));
-    if let Some(c) = color_field("rail") { base.rail = c; }
-    if let Some(c) = color_field("bg") { base.bg = c; }
-    if let Some(c) = color_field("surface") { base.surface = c; }
-    if let Some(c) = color_field("surface_alt") { base.surface_alt = c; }
-    if let Some(c) = color_field("selected") { base.selected = c; }
-    if let Some(c) = color_field("hover") { base.hover = c; }
-    if let Some(c) = color_field("border") { base.border = c; }
-    if let Some(c) = color_field("border_subtle") { base.border_subtle = c; }
-    if let Some(c) = color_field("text") { base.text = c; }
-    if let Some(c) = color_field("text_muted") { base.text_muted = c; }
-    if let Some(c) = color_field("accent") { base.accent = c; base.bar_fill = c; }
-    if let Some(c) = color_field("accent_fg") { base.accent_fg = c; }
-    if let Some(c) = color_field("bar_track") { base.bar_track = c; }
-    if let Some(c) = color_field("bar_fill") { base.bar_fill = c; }
-    if let Some(c) = color_field("danger") { base.danger = c; }
-    if let Some(c) = color_field("danger_bg") { base.danger_bg = c; }
-    if let Some(c) = color_field("ok") { base.ok = c; }
-    if let Some(c) = color_field("warn") { base.warn = c; }
-    if let Ok(r) = tbl.get::<f32>("radius") { base.radius = r.clamp(0.0, 20.0); }
-    if let Ok(r) = tbl.get::<f32>("card_radius") { base.card_radius = r.clamp(0.0, 24.0); }
+    if let Some(c) = color_field("rail") {
+        base.rail = c;
+    }
+    if let Some(c) = color_field("bg") {
+        base.bg = c;
+    }
+    if let Some(c) = color_field("surface") {
+        base.surface = c;
+    }
+    if let Some(c) = color_field("surface_alt") {
+        base.surface_alt = c;
+    }
+    if let Some(c) = color_field("selected") {
+        base.selected = c;
+    }
+    if let Some(c) = color_field("hover") {
+        base.hover = c;
+    }
+    if let Some(c) = color_field("border") {
+        base.border = c;
+    }
+    if let Some(c) = color_field("border_subtle") {
+        base.border_subtle = c;
+    }
+    if let Some(c) = color_field("text") {
+        base.text = c;
+    }
+    if let Some(c) = color_field("text_muted") {
+        base.text_muted = c;
+    }
+    if let Some(c) = color_field("accent") {
+        base.accent = c;
+        base.bar_fill = c;
+    }
+    if let Some(c) = color_field("accent_fg") {
+        base.accent_fg = c;
+    }
+    if let Some(c) = color_field("bar_track") {
+        base.bar_track = c;
+    }
+    if let Some(c) = color_field("bar_fill") {
+        base.bar_fill = c;
+    }
+    if let Some(c) = color_field("danger") {
+        base.danger = c;
+    }
+    if let Some(c) = color_field("danger_bg") {
+        base.danger_bg = c;
+    }
+    if let Some(c) = color_field("ok") {
+        base.ok = c;
+    }
+    if let Some(c) = color_field("warn") {
+        base.warn = c;
+    }
+    if let Ok(r) = tbl.get::<f32>("radius") {
+        base.radius = r.clamp(0.0, 20.0);
+    }
+    if let Ok(r) = tbl.get::<f32>("card_radius") {
+        base.card_radius = r.clamp(0.0, 24.0);
+    }
     Some(base)
 }
 
 fn apply_lua_table(tbl: &Table, reg: &mut ThemeRegistry) {
     if let Ok(theme) = tbl.get::<String>("theme") {
-        let norm = normalize_legacy_id(&theme);
+        let norm = theme.trim();
         if !norm.is_empty() {
             reg.global = norm.to_string();
         }
@@ -134,10 +179,8 @@ fn apply_lua_table(tbl: &Table, reg: &mut ThemeRegistry) {
                         if t.is_empty() || t.eq_ignore_ascii_case("global") {
                             reg.overrides.remove(&app_key.to_ascii_lowercase());
                         } else {
-                            reg.overrides.insert(
-                                app_key.to_ascii_lowercase(),
-                                normalize_legacy_id(t).to_string(),
-                            );
+                            reg.overrides
+                                .insert(app_key.to_ascii_lowercase(), t.to_string());
                         }
                     }
                 }
@@ -163,11 +206,20 @@ pub fn eval_lua_config_into(src: &str, reg: &mut ThemeRegistry) -> Result<(), St
     let okami_tbl = lua.create_table().map_err(|e| e.to_string())?;
     let app_themes = lua.create_table().map_err(|e| e.to_string())?;
     let custom_themes = lua.create_table().map_err(|e| e.to_string())?;
-    okami_tbl.set("app_themes", app_themes).map_err(|e| e.to_string())?;
-    okami_tbl.set("custom_themes", custom_themes).map_err(|e| e.to_string())?;
-    lua.globals().set("okami", okami_tbl).map_err(|e| e.to_string())?;
+    okami_tbl
+        .set("app_themes", app_themes)
+        .map_err(|e| e.to_string())?;
+    okami_tbl
+        .set("custom_themes", custom_themes)
+        .map_err(|e| e.to_string())?;
+    lua.globals()
+        .set("okami", okami_tbl)
+        .map_err(|e| e.to_string())?;
 
-    let ret: Value = lua.load(src).eval().map_err(|e| format!("Lua config: {e}"))?;
+    let ret: Value = lua
+        .load(src)
+        .eval()
+        .map_err(|e| format!("Lua config: {e}"))?;
     if let Ok(tbl) = lua.globals().get::<Table>("okami") {
         apply_lua_table(&tbl, reg);
     }
@@ -184,7 +236,7 @@ pub fn load_registry_from_dir(dir: &Path, legacy_file: Option<&Path>) -> ThemeRe
         if let Ok(raw) = fs::read_to_string(legacy) {
             let t = raw.trim();
             if !t.is_empty() {
-                reg.global = normalize_legacy_id(t).to_string();
+                reg.global = t.to_string();
             }
         }
     }
@@ -196,6 +248,12 @@ pub fn load_registry_from_dir(dir: &Path, legacy_file: Option<&Path>) -> ThemeRe
     if let Ok(src) = fs::read_to_string(&overrides) {
         let _ = eval_lua_config_into(&src, &mut reg);
     }
+    reg.global = reg.canonical(&reg.global).to_owned();
+    reg.overrides = reg
+        .overrides
+        .iter()
+        .map(|(k, v)| (k.clone(), reg.canonical(v).to_owned()))
+        .collect();
     reg
 }
 
@@ -254,9 +312,19 @@ pub fn save_theme_overrides_in(
     global: &str,
     overrides: &BTreeMap<String, String>,
 ) -> Result<(), String> {
-    let global_clean = normalize_legacy_id(global);
+    let global_clean = global.trim();
     let lua_src = render_overrides_lua(global_clean, overrides);
-    write_atomic_str(&dir.join("overrides.lua"), &lua_src)
+    let original = dir.join("overrides.lua");
+    let backup = dir.join("overrides.pre-15.lua");
+    // A substituição atômica mantém o conteúdo anterior no primeiro link.
+    if original.try_exists().map_err(|e| e.to_string())? {
+        match fs::hard_link(&original, &backup) {
+            Ok(()) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(e) => return Err(format!("Falha no backup dos temas: {e}")),
+        }
+    }
+    write_atomic_str(&original, &lua_src)
         .map_err(|e| format!("Falha ao salvar overrides.lua: {e}"))?;
 
     // Garante um init.lua inicial documentado se o usuário ainda não criou o seu
@@ -333,11 +401,15 @@ mod tests {
         save_theme_overrides_in(&dir, None, "memory", &ov).unwrap();
 
         let reg = load_registry_from_dir(&dir, None);
-        assert_eq!(reg.global, "memory");
-        assert_eq!(reg.resolve_for(AppId::Cho).id, "memory");
-        assert_eq!(reg.resolve_for(AppId::Tana).id, "jornal");
+        assert_eq!(reg.global, "catppuccin");
+        assert_eq!(reg.resolve_for(AppId::Cho).id, "catppuccin");
+        assert_eq!(reg.resolve_for(AppId::Tana).id, "solarized");
         assert_eq!(reg.resolve_for(AppId::Obi).id, "custom_gold");
         assert_eq!(reg.resolve_for(AppId::Obi).accent, 0xffd166);
+        let prior = fs::read(dir.join("overrides.lua")).unwrap();
+        save_theme_overrides_in(&dir, None, &reg.global, &reg.overrides).unwrap();
+        save_theme_overrides_in(&dir, None, "riot", &reg.overrides).unwrap();
+        assert_eq!(fs::read(dir.join("overrides.pre-15.lua")).unwrap(), prior);
 
         let _ = fs::remove_dir_all(&dir);
     }

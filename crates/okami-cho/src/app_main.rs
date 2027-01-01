@@ -1,4 +1,3 @@
-use gpui::AnimationExt as _;
 use std::collections::HashSet;
 use std::fs;
 use std::path::PathBuf;
@@ -8,21 +7,18 @@ use std::time::Duration;
 use gpui::{
     App, Bounds, Context, FocusHandle, FontWeight, KeyDownEvent, MouseButton, ObjectFit, Render,
     ResizeEdge, ScrollHandle, Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations,
-    WindowOptions, div, img, prelude::*, px, rgb, rgba, size,
+    WindowOptions, div, img, prelude::*, px, rgb, size,
 };
 use gpui_platform::application;
 use okami_core::atomic::write_atomic_str;
 use okami_core::hypr::sync_hypr_theme_borders;
 use okami_core::instance::{runtime_pid_file, stop_previous_for};
 use okami_core::lua_config::{load_theme_registry, save_theme_overrides};
-use okami_theme::{AppId, ThemePolarity, ThemeRegistry, ThemeSpec};
+use okami_theme::{AppId, ThemeRegistry, ThemeSpec};
 use okami_ui::previews::render_app_theme_preview;
-use okami_ui::{
-    app_brand_badge, translucent_bg, translucent_border, translucent_surface,
-};
 
 use crate::audio::{
-    AudioCard, AudioDevice, AudioSnapshot, AudioStream, move_stream_to_sink, play_speaker_test,
+    AudioCard, AudioSnapshot, AudioStream, move_stream_to_sink, play_speaker_test,
     restart_pipewire, run_pipewire_diagnostics, scan_audio, set_card_profile, set_default_sink,
     set_default_source, set_pipewire_min_quantum, set_sink_volume, set_source_volume,
     set_stream_volume, toggle_sink_mute, toggle_source_mute, toggle_stream_mute,
@@ -34,9 +30,9 @@ use crate::display_visual::{
     scan_wallpapers, set_default_for_mimes,
 };
 use crate::network::{
-    NetInterface, NetworkSnapshot, NmProfile, fmt_bytes, reconnect_profile, run_dns_diagnostics,
-    run_ethtool_readonly, run_flush_dns, run_ping_diagnostics, run_ufw_status, save_safe_profile,
-    scan_network,
+    NetInterface, NetworkSnapshot, NmProfile, ProfileAction, fmt_bytes, reconnect_profile,
+    run_dns_diagnostics, run_ethtool_readonly, run_flush_dns, run_ping_diagnostics, run_ufw_status,
+    save_safe_profile, scan_network,
 };
 use crate::system_input::{
     InputSettings, ServiceStatus, restart_session_service, scan_session_services,
@@ -48,7 +44,12 @@ const WIN_H: f32 = 680.0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ChoTab {
-    User, Tail, About, Packages, Suite, Mixer,
+    User,
+    Tail,
+    About,
+    Packages,
+    Suite,
+    Mixer,
     Themes,
     Visual,
     Display,
@@ -59,42 +60,24 @@ enum ChoTab {
 }
 
 impl ChoTab {
-    const ALL: [ChoTab; 13] = [
-        ChoTab::User,
-        ChoTab::Themes,
-        ChoTab::Visual,
-        ChoTab::Display,
-        ChoTab::Audio,
-        ChoTab::Mixer,
-        ChoTab::Suite,
-        ChoTab::Network,
-        ChoTab::Tail,
-        ChoTab::Apps,
-        ChoTab::System,
-        ChoTab::Packages,
-        ChoTab::About,
-    ];
-
-    fn key_num(self) -> &'static str {
+    fn group(self, current: usize) -> usize {
         match self {
-            Self::Suite => "O", Self::Mixer => "M",
-            Self::Packages => "P",
-            Self::User => "0",
-            Self::Tail => "8",
-            Self::About => "9",
-            Self::Themes => "1",
-            Self::Visual => "2",
-            Self::Display => "3",
-            Self::Audio => "4",
-            Self::Network => "5",
-            Self::Apps => "6",
-            Self::System => "7",
+            Self::User => current,
+            Self::Themes | Self::Visual => 0,
+            Self::Audio | Self::Mixer => 1,
+            Self::Network | Self::Tail => 2,
+            Self::Display => 3,
+            Self::System => 4,
+            Self::Apps | Self::Packages => 5,
+            Self::Suite => 6,
+            Self::About => 7,
         }
     }
 
     fn tag(self) -> &'static str {
         match self {
-            Self::Suite => "okami", Self::Mixer => "mixer",
+            Self::Suite => "okami",
+            Self::Mixer => "mixer",
             Self::Packages => "pacotes",
             Self::User => "usuario",
             Self::Tail => "tailscale",
@@ -109,60 +92,10 @@ impl ChoTab {
         }
     }
 
-    fn icon(self) -> &'static str {
-        match self {
-            Self::Suite => "○", Self::Mixer => "♫",
-            Self::Packages => "◇",
-            Self::User => "◉",
-            Self::Tail => "⌁",
-            Self::About => "ⓘ",
-            Self::Themes => "󰏘",
-            Self::Visual => "󰸉",
-            Self::Display => "󰍹",
-            Self::Audio => "󰕾",
-            Self::Network => "󰛳",
-            Self::Apps => "󰀻",
-            Self::System => "󰒓",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Suite => "Okami", Self::Mixer => "Mixer",
-            Self::Packages => "Pacotes",
-            Self::User => "Usuário",
-            Self::Tail => "Tailscale",
-            Self::About => "Sobre",
-            Self::Themes => "Temas",
-            Self::Visual => "Visual & Wall",
-            Self::Display => "Tela",
-            Self::Audio => "Áudio",
-            Self::Network => "Rede",
-            Self::Apps => "Apps Padrão",
-            Self::System => "Sistema",
-        }
-    }
-
-    fn subtitle(self) -> &'static str {
-        match self {
-            Self::Suite => "Preferências dos aplicativos", Self::Mixer => "Volume e saída por aplicativo",
-            Self::Packages => "Pacotes instalados · digite para pesquisar",
-            Self::User => "Conta local e sessão",
-            Self::Tail => "Estado e dispositivos da rede privada",
-            Self::About => "Informações do sistema e da suíte",
-            Self::Themes => "11 temas Okami (6 escuros + 5 claros), prévia real por aplicativo e overrides Lua independentes",
-            Self::Visual => "Layout Hyprland, geometria salva automaticamente e galeria de wallpapers",
-            Self::Display => "Monitores Hyprland com proteção automática de reversão em 10 segundos",
-            Self::Audio => "Mixer PipeWire, saídas/entradas, roteamento por aplicativo e estabilidade",
-            Self::Network => "Interfaces ativas, perfis NetworkManager e ferramentas seguras de diagnóstico",
-            Self::Apps => "Associações padrão XDG MIME para vídeos, arquivos, navegador e documentos",
-            Self::System => "Mouse, teclado (salvamento imediato) e serviços da sessão Wayland",
-        }
-    }
-
     fn from_arg(arg: &str) -> Option<Self> {
         match arg.trim().to_lowercase().as_str() {
-            "okami" => Some(Self::Suite), "mixer" => Some(Self::Mixer),
+            "okami" => Some(Self::Suite),
+            "mixer" => Some(Self::Mixer),
             "pacotes" | "packages" => Some(Self::Packages),
             "usuario" | "0" => Some(Self::User),
             "tailscale" | "8" => Some(Self::Tail),
@@ -181,6 +114,7 @@ impl ChoTab {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NetEditField {
+    Extra(usize),
     Ipv4Addr,
     Ipv4Gw,
     Dns,
@@ -188,6 +122,9 @@ enum NetEditField {
 
 #[derive(Clone, Debug)]
 struct NetProfileEditor {
+    original: NmProfile,
+    require_pmf: bool,
+    advanced: [String; 5],
     profile_name: String,
     was_active: bool,
     ipv4_method: String, // "auto" | "manual"
@@ -206,26 +143,29 @@ struct PendingDisplayRevert {
     gen_id: u64,
 }
 
+#[path = "board.rs"]
+mod board;
 struct ChoView {
-    packages:Vec<(String,String,String)>,
-    package_query:String, package_page:usize,
-    font_menu:Option<usize>,
-    package_detail:String,
-    details: String,
+    board: board::Board,
+    packages: Vec<crate::packages::Package>,
+    category: usize,
+    flags: Vec<(String, String, Option<String>, bool)>,
+    flag: Option<String>,
+    value: String,
+    package_page: usize,
+    package_detail: String,
+    tailscale: String,
     focus_handle: FocusHandle,
     palette: Palette,
-    active_tab: ChoTab,
     content_scroll: ScrollHandle,
     report_scroll: ScrollHandle,
 
     // Estúdio de Temas Okami (independente por app + prévia ao vivo)
     theme_reg: ThemeRegistry,
-    theme_target_app: Option<AppId>,
-    theme_preview_app: AppId,
-    theme_preview_id: String,
 
     net: NetworkSnapshot,
     net_loaded: bool,
+    profile_action: Option<ProfileAction>,
     net_editor: Option<NetProfileEditor>,
 
     audio: AudioSnapshot,
@@ -235,31 +175,20 @@ struct ChoView {
     monitors: Vec<MonitorInfo>,
     monitors_loaded: bool,
     monitor_boot_saved: bool,
-    display_guard:Option<std::process::Child>,
+    display_guard: Option<std::process::Child>,
     pending_revert: Option<PendingDisplayRevert>,
     revert_gen: u64,
 
     visual: VisualSettings,
     wallpapers: Vec<PathBuf>,
-    wall_page: usize,
     playing: Option<PathBuf>,
-    visual_loaded: bool,
-    visual_dirty: bool,
 
-    display_menu: String,
-    open_mime: Option<usize>,
-    meters: std::collections::HashMap<(u32,u32),crate::meter::Meter>,
-    meter_style:usize,
-    auto_route:bool,
-    show_outputs:bool,
-    boost: bool,
+    meters: std::collections::HashMap<(u32, u32), crate::meter::Meter>,
     mime_rows: Vec<MimeCategoryRow>,
-    apps_loaded: bool,
 
     services: Vec<ServiceStatus>,
     services_loaded: bool,
     input_cfg: InputSettings,
-    input_dirty: bool,
 
     report_modal: Option<ToolReport>,
     busy_label: Option<String>,
@@ -272,24 +201,27 @@ impl ChoView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
         let theme_reg = load_theme_registry();
-        let initial_preview_id = theme_reg.global.clone();
 
         let mut view = Self {
+            board: board::Board::new(),
             focus_handle,
             palette: Palette::okami(),
-            active_tab: initial_tab,
-            packages:vec![],package_query:String::new(),package_page:0,
-            font_menu:None,package_detail:String::new(),details: String::new(),
+            packages: vec![],
+            category: 0,
+            flags: vec![],
+            flag: None,
+            value: String::new(),
+            package_page: 0,
+            package_detail: String::new(),
+            tailscale: String::new(),
             content_scroll: ScrollHandle::new(),
             report_scroll: ScrollHandle::new(),
 
             theme_reg,
-            theme_target_app: None,
-            theme_preview_app: AppId::Obi,
-            theme_preview_id: initial_preview_id,
 
             net: NetworkSnapshot::default(),
             net_loaded: false,
+            profile_action: None,
             net_editor: None,
 
             audio: AudioSnapshot::default(),
@@ -299,31 +231,20 @@ impl ChoView {
             monitors: Vec::new(),
             monitors_loaded: false,
             monitor_boot_saved: has_monitor_override(),
-            display_guard:None,
+            display_guard: None,
             pending_revert: None,
             revert_gen: 0,
 
             visual: VisualSettings::load(),
             wallpapers: Vec::new(),
-            wall_page: 0,
             playing: None,
-            visual_loaded: false,
-            visual_dirty: false,
 
-            display_menu: String::new(),
-            open_mime: None,
-            meters:Default::default(),
-            meter_style:crate::meter::style(),
-            auto_route:okami_core::auto_route(),
-            show_outputs:false,
-            boost: std::fs::read_to_string(runtime_pid_file("okami-audio").with_extension("boost")).as_deref().ok()==Some("1"),
+            meters: Default::default(),
             mime_rows: Vec::new(),
-            apps_loaded: false,
 
             services: Vec::new(),
             services_loaded: false,
             input_cfg: InputSettings::load(),
-            input_dirty: false,
 
             report_modal: None,
             busy_label: None,
@@ -331,126 +252,51 @@ impl ChoView {
             toast_gen: 0,
         };
 
-        view.refresh_tab(initial_tab, cx);
-        cx.spawn(async move|this,cx|{
-            let mut delay=250;
-            loop{
-                cx.background_executor().timer(Duration::from_millis(delay)).await;
-                let Ok(ms)=this.update(cx,|v,cx|{
-                    if v.active_tab!=ChoTab::Mixer{v.meters.clear();return 250;}
-                    let mut changed=false;
-                    for m in v.meters.values_mut(){changed|=m.tick();}
-                    if changed{cx.notify();}
+        view.board.group = initial_tab.group(view.board.group);
+        view.load_board(cx);
+        cx.spawn(async move |this, cx| {
+            let mut delay = 250;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(delay))
+                    .await;
+                let Ok(ms) = this.update(cx, |v, cx| {
+                    if v.board.group != 1 {
+                        v.meters.clear();
+                        return 250;
+                    }
+                    let mut changed = false;
+                    for m in v.meters.values_mut() {
+                        changed |= m.tick();
+                    }
+                    if changed {
+                        cx.notify();
+                    }
                     66
-                })else{break};
-                delay=ms;
+                }) else {
+                    break;
+                };
+                delay = ms;
             }
-        }).detach();
-        cx.spawn(async move |this,cx|{
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_secs(2)).await;
-                if this.update(cx,|view,cx|{
-                    if view.active_tab==ChoTab::Mixer {view.refresh_tab(ChoTab::Mixer,cx);}
-                }).is_err(){break;}
+                if this
+                    .update(cx, |view, cx| {
+                        if view.board.group == 1 {
+                            view.refresh_data(ChoTab::Mixer, cx);
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
             }
-        }).detach();
+        })
+        .detach();
         view
-    }
-
-    fn persist_visual(&mut self, cx: &mut Context<Self>) {
-        match self.visual.save_and_apply() {
-            Ok(msg) => {
-                self.visual_dirty = false;
-                self.show_toast(msg, true, cx);
-            }
-            Err(e) => {
-                self.visual_dirty = true;
-                self.show_toast(e, false, cx);
-            }
-        }
-    }
-
-    fn persist_input(&mut self, cx: &mut Context<Self>) {
-        match self.input_cfg.save_and_apply() {
-            Ok(msg) => {
-                self.input_dirty = false;
-                self.show_toast(msg, true, cx);
-            }
-            Err(e) => {
-                self.input_dirty = true;
-                self.show_toast(e, false, cx);
-            }
-        }
-    }
-
-    fn select_theme_target(&mut self, target: Option<AppId>, cx: &mut Context<Self>) {
-        self.theme_target_app = target;
-        if let Some(app) = target {
-            self.theme_preview_app = app;
-            self.theme_preview_id = self.theme_reg.theme_id_for(app).to_string();
-        } else {
-            self.theme_preview_id = self.theme_reg.global.clone();
-        }
-        cx.notify();
-    }
-
-    fn apply_theme_to_target(&mut self, force_global: bool, cx: &mut Context<Self>) {
-        let mut global = self.theme_reg.global.clone();
-        let mut overrides = self.theme_reg.overrides.clone();
-        let chosen = self.theme_preview_id.clone();
-
-        let target_label = if force_global || self.theme_target_app.is_none() {
-            global = chosen.clone();
-            "toda a suíte Okami".to_string()
-        } else if let Some(app) = self.theme_target_app {
-            overrides.insert(app.key().to_string(), chosen.clone());
-            format!("{} ({})", app.display_name(), app.role_pt())
-        } else {
-            "toda a suíte Okami".to_string()
-        };
-
-        match save_theme_overrides(&global, &overrides) {
-            Ok(()) => {
-                self.theme_reg = load_theme_registry();
-                self.palette = Palette::okami();
-                let global_spec = self
-                    .theme_reg
-                    .find(&self.theme_reg.global)
-                    .unwrap_or_else(|| self.theme_reg.resolve_for(AppId::Cho));
-                sync_hypr_theme_borders(&global_spec);
-                let _ = self.visual.save_and_apply();
-                let theme_name = self
-                    .theme_reg
-                    .find(&chosen)
-                    .map(|t| t.name)
-                    .unwrap_or(chosen);
-                self.show_toast(
-                    format!("✓ Tema {theme_name} aplicado em {target_label}"),
-                    true,
-                    cx,
-                );
-            }
-            Err(e) => self.show_toast(e, false, cx),
-        }
-    }
-
-    fn reset_target_to_global(&mut self, app: AppId, cx: &mut Context<Self>) {
-        let global = self.theme_reg.global.clone();
-        let mut overrides = self.theme_reg.overrides.clone();
-        overrides.remove(app.key());
-        match save_theme_overrides(&global, &overrides) {
-            Ok(()) => {
-                self.theme_reg = load_theme_registry();
-                self.theme_preview_id = self.theme_reg.global.clone();
-                self.palette = Palette::okami();
-                self.show_toast(
-                    format!("✓ {} agora segue o tema global", app.display_name()),
-                    true,
-                    cx,
-                );
-            }
-            Err(e) => self.show_toast(e, false, cx),
-        }
     }
 
     fn show_toast(&mut self, msg: impl Into<String>, ok: bool, cx: &mut Context<Self>) {
@@ -473,20 +319,9 @@ impl ChoView {
         .detach();
     }
 
-    fn switch_tab(&mut self, tab: ChoTab, cx: &mut Context<Self>) {
-        if self.active_tab != tab {
-            self.active_tab = tab;
-            self.content_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
-            let _ = write_atomic_str(
-                &runtime_pid_file("cho"),
-                &format!("{}:{}\n", std::process::id(), tab.tag()),
-            );
-            cx.notify();
-        }
-        self.refresh_tab(tab, cx);
-    }
-
     fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.meters.clear();
+        std::thread::spawn(crate::bluetooth::stop_discovery);
         if let Some(pending) = self.pending_revert.take() {
             self.cancel_guard();
             self.revert_gen = self.revert_gen.wrapping_add(1);
@@ -495,44 +330,52 @@ impl ChoView {
         window.remove_window();
         cx.notify();
     }
+}
 
-    fn refresh_tab(&mut self, tab: ChoTab, cx: &mut Context<Self>) {
+impl Drop for ChoView {
+    fn drop(&mut self) {
+        self.meters.clear();
+    }
+}
+
+impl ChoView {
+
+    fn refresh_data(&mut self, tab: ChoTab, cx: &mut Context<Self>) {
         match tab {
             ChoTab::Packages => {
-                cx.spawn(async move |this,cx|{
-                    let list=cx.background_executor().spawn(async{crate::packages::installed()}).await;
-                    let _=this.update(cx,|view,cx|{view.packages=list;cx.notify();});
-                }).detach();
+                cx.spawn(async move |this, cx| {
+                    let list = cx
+                        .background_executor()
+                        .spawn(async { crate::packages::installed() })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        view.packages = list;
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
-            ChoTab::User | ChoTab::Tail | ChoTab::About => {
-                self.details="Consultando…".into();
-                cx.spawn(async move |this,cx|{
-                    let report=cx.background_executor().spawn(async move {
-                        let read=|cmd:&str,args:&[&str]| Command::new(cmd).args(args).output().ok()
-                            .filter(|out|out.status.success()).map(|out|String::from_utf8_lossy(&out.stdout).trim().to_string()).unwrap_or_else(||"Indisponível".into());
-                        let env=|key:&str|std::env::var(key).unwrap_or_else(|_|"—".into());
-                        match tab {
-                            ChoTab::User=>format!("{}  ·  {}\n\nPasta pessoal    {}\nSessão    {}\nShell    {}\n\nGrupos    {}",env("USER"),read("uname",&["-n"]),env("HOME"),env("XDG_CURRENT_DESKTOP"),env("SHELL"),read("id",&["-Gn"])),
-                            ChoTab::Tail=>format!("IPv4    {}\n\n{}",read("tailscale",&["ip","-4"]),read("tailscale",&["status"])),
-                            _=>format!("Okami   {}\nRust  ·  GPUI  ·  Lua 5.4\n\n{}\n{}\n\n{}\n\nObrigado por usar e ajudar a melhorar o Okami.",env!("CARGO_PKG_VERSION"),read("uname",&["-srm"]),read("uname",&["-n"]),read("uptime",&["-p"])),
-                        }
-                    }).await;
-                    let _=this.update(cx,|view,cx|if view.active_tab==tab{view.details=report;cx.notify();});
-                }).detach();
+            ChoTab::Tail => {
+                self.tailscale = "Consultando…".into();
+                cx.spawn(async move |this, cx| {
+                    let report = cx
+                        .background_executor()
+                        .spawn(async { crate::tailscale::scan() })
+                        .await;
+                    let _ = this.update(cx, |view, cx| {
+                        (view.tailscale, view.flags) = report;
+                        cx.notify();
+                    });
+                })
+                .detach();
             }
-            ChoTab::Themes => {
-                okami_core::lua_config::invalidate_cache();
-                self.theme_reg = load_theme_registry();
-                if let Some(app) = self.theme_target_app {
-                    self.theme_preview_id = self.theme_reg.theme_id_for(app).to_string();
-                } else {
-                    self.theme_preview_id = self.theme_reg.global.clone();
-                }
-                cx.notify();
-            }
+            ChoTab::User | ChoTab::Themes | ChoTab::Visual | ChoTab::About => {}
             ChoTab::Network => {
                 cx.spawn(async move |this, cx| {
-                    let snap = cx.background_executor().spawn(async move { scan_network() }).await;
+                    let snap = cx
+                        .background_executor()
+                        .spawn(async move { scan_network() })
+                        .await;
                     let _ = this.update(cx, |view, cx| {
                         view.net = snap;
                         view.net_loaded = true;
@@ -541,19 +384,36 @@ impl ChoView {
                 })
                 .detach();
             }
-            ChoTab::Suite => {},
+            ChoTab::Suite => {}
             ChoTab::Audio | ChoTab::Mixer => {
                 cx.spawn(async move |this, cx| {
-                    let snap = cx.background_executor().spawn(async move { scan_audio() }).await;
+                    let snap = cx
+                        .background_executor()
+                        .spawn(async move { scan_audio() })
+                        .await;
                     let _ = this.update(cx, |view, cx| {
-                        if view.active_tab==ChoTab::Mixer {
-                            view.meters.retain(|key,_|snap.streams.iter().any(|s|(s.id,s.sink_id)==*key));
-                            for st in &snap.streams{
-                                if let Some(sink)=snap.sinks.iter().find(|d|d.id==st.sink_id){
-                                    if let std::collections::hash_map::Entry::Vacant(slot)=view.meters.entry((st.id,st.sink_id)){
-                                        if let Some(m)=crate::meter::Meter::new(st.id,&sink.name){slot.insert(m);}
+                        if view.board.group == 1 {
+                            view.meters.retain(|key, _| {
+                                snap.streams.iter().any(|s| (s.id, s.sink_id) == *key)
+                            });
+                            for st in &snap.streams {
+                                if let Some(sink) = snap.sinks.iter().find(|d| d.id == st.sink_id) {
+                                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                                        view.meters.entry((st.id, st.sink_id))
+                                    {
+                                        if let Some(m) = crate::meter::Meter::new(st.id, &sink.name)
+                                        {
+                                            slot.insert(m);
+                                        }
                                     }
                                 }
+                            }
+                        }
+                        for (key, devices) in
+                            [("Volume", &snap.sinks), ("Microfone", &snap.sources)]
+                        {
+                            if let Some(dev) = devices.iter().find(|d| d.is_default) {
+                                view.board.update_volume(key, dev.volume_pct);
                             }
                         }
                         view.audio = snap;
@@ -578,25 +438,6 @@ impl ChoView {
                 })
                 .detach();
             }
-            ChoTab::Visual => {
-                let keep_dirty = self.visual_dirty;
-                cx.spawn(async move |this, cx| {
-                    let (vis, walls, playing) = cx
-                        .background_executor()
-                        .spawn(async move { (VisualSettings::load(), scan_wallpapers(), crate::helpers::playing()) })
-                        .await;
-                    let _ = this.update(cx, |view, cx| {
-                        if !keep_dirty {
-                            view.visual = vis;
-                        }
-                        view.wallpapers = walls;
-                        view.playing = playing;
-                        view.visual_loaded = true;
-                        cx.notify();
-                    });
-                })
-                .detach();
-            }
             ChoTab::Apps => {
                 cx.spawn(async move |this, cx| {
                     let rows = cx
@@ -605,24 +446,19 @@ impl ChoView {
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         view.mime_rows = rows;
-                        view.apps_loaded = true;
                         cx.notify();
                     });
                 })
                 .detach();
             }
             ChoTab::System => {
-                let keep_dirty = self.input_dirty;
                 cx.spawn(async move |this, cx| {
-                    let (svcs, inp) = cx
+                    let svcs = cx
                         .background_executor()
-                        .spawn(async move { (scan_session_services(), InputSettings::load()) })
+                        .spawn(async { scan_session_services() })
                         .await;
                     let _ = this.update(cx, |view, cx| {
                         view.services = svcs;
-                        if !keep_dirty {
-                            view.input_cfg = inp;
-                        }
                         view.services_loaded = true;
                         cx.notify();
                     });
@@ -654,11 +490,15 @@ impl ChoView {
         .detach();
     }
 
-    fn cancel_guard(&mut self){
+    fn cancel_guard(&mut self) {
         use std::io::Write;
-        if let Some(mut child)=self.display_guard.take(){
-            if let Some(mut pipe)=child.stdin.take(){let _=pipe.write_all(b"keep\n");}
-            std::thread::spawn(move||{let _=child.wait();});
+        if let Some(mut child) = self.display_guard.take() {
+            if let Some(mut pipe) = child.stdin.take() {
+                let _ = pipe.write_all(b"keep\n");
+            }
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
         }
     }
 
@@ -689,10 +529,16 @@ impl ChoView {
             return;
         }
 
-        if self.pending_revert.is_some(){self.show_toast("Confirme ou reverta a mudança anterior",false,cx);return}
-        match crate::display_visual::guard_display(&prev_spec){
-            Ok(child)=>self.display_guard=Some(child),
-            Err(e)=>{self.show_toast(e,false,cx);return;}
+        if self.pending_revert.is_some() {
+            self.show_toast("Confirme ou reverta a mudança anterior", false, cx);
+            return;
+        }
+        match crate::display_visual::guard_display(&prev_spec) {
+            Ok(child) => self.display_guard = Some(child),
+            Err(e) => {
+                self.show_toast(e, false, cx);
+                return;
+            }
         }
         if let Err(err) = apply_monitor_spec(&next_spec) {
             self.cancel_guard();
@@ -703,7 +549,6 @@ impl ChoView {
         self.revert_gen = self.revert_gen.wrapping_add(1);
         let gen_id = self.revert_gen;
         let mon_name = mon.name.clone();
-
 
         self.pending_revert = Some(PendingDisplayRevert {
             monitor_name: mon_name,
@@ -743,13 +588,17 @@ impl ChoView {
                         }
                         if rem == 0 {
                             view.pending_revert = None;
-                            if let Some(mut child)=view.display_guard.take(){std::thread::spawn(move||{let _=child.wait();});}
+                            if let Some(mut child) = view.display_guard.take() {
+                                std::thread::spawn(move || {
+                                    let _ = child.wait();
+                                });
+                            }
                             view.show_toast(
                                 "↩ Configuração de tela revertida automaticamente",
                                 false,
                                 cx,
                             );
-                            view.refresh_tab(ChoTab::Display, cx);
+                            view.refresh_data(ChoTab::Display, cx);
                             return false;
                         }
                         pending.seconds_left = rem;
@@ -781,7 +630,7 @@ impl ChoView {
             match apply_monitor_spec(&spec) {
                 Ok(()) => {
                     self.show_toast("↩ Configuração de tela restaurada", true, cx);
-                    self.refresh_tab(ChoTab::Display, cx);
+                    self.refresh_data(ChoTab::Display, cx);
                 }
                 Err(e) => self.show_toast(format!("Erro ao reverter: {e}"), false, cx),
             }
@@ -789,7 +638,12 @@ impl ChoView {
     }
 
     fn open_net_editor(&mut self, prof: &NmProfile, cx: &mut Context<Self>) {
+        self.profile_action = None;
+        self.flag = None;
         self.net_editor = Some(NetProfileEditor {
+            original: prof.clone(),
+            require_pmf: false,
+            advanced: prof.advanced.clone(),
             profile_name: prof.name.clone(),
             was_active: prof.active,
             ipv4_method: if prof.ipv4_method == "manual" {
@@ -822,7 +676,9 @@ impl ChoView {
                 .background_executor()
                 .spawn(async move {
                     save_safe_profile(
-                        &ed.profile_name,
+                        &ed.original,
+                        ed.require_pmf,
+                        &ed.advanced,
                         &ed.ipv4_method,
                         &ed.ipv4_addr,
                         &ed.ipv4_gw,
@@ -838,7 +694,7 @@ impl ChoView {
                     Ok(msg) => {
                         view.net_editor = None;
                         view.show_toast(msg, true, cx);
-                        view.refresh_tab(ChoTab::Network, cx);
+                        view.refresh_data(ChoTab::Network, cx);
                     }
                     Err(err) => {
                         view.show_toast(err, false, cx);
@@ -849,7 +705,12 @@ impl ChoView {
         .detach();
     }
 
-    fn handle_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn handle_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
 
@@ -862,7 +723,58 @@ impl ChoView {
             return;
         }
 
-        // 2. Network profile editor modal active
+        if let Some(action) = self.profile_action.as_mut() {
+            if key == "escape" {
+                self.profile_action = None;
+            } else if let ProfileAction::Create {
+                name,
+                security,
+                enterprise,
+                field,
+                target,
+            } = action
+            {
+                let count = match *security {
+                    "tls" => 6,
+                    "peap" | "ttls" => 4,
+                    _ => 1,
+                };
+                let first = usize::from(target.is_some());
+                if first == count {
+                    return;
+                }
+                if key == "tab" {
+                    let n = count - first;
+                    *field = first
+                        + (*field - first
+                            + if event.keystroke.modifiers.shift {
+                                n - 1
+                            } else {
+                                1
+                            })
+                            % n;
+                    cx.notify();
+                    return;
+                }
+                let name = if *field == 0 {
+                    name
+                } else {
+                    &mut enterprise[*field - 1]
+                };
+                if key == "backspace" {
+                    name.pop();
+                } else if let Some(c) = event
+                    .keystroke
+                    .key_char
+                    .as_ref()
+                    .filter(|s| !s.chars().any(char::is_control))
+                {
+                    name.push_str(c);
+                }
+            }
+            cx.notify();
+            return;
+        }
         if let Some(ed) = self.net_editor.as_mut() {
             match key {
                 "escape" => {
@@ -876,7 +788,9 @@ impl ChoView {
                     ed.focused_field = match (ed.ipv4_method.as_str(), ed.focused_field) {
                         ("manual", NetEditField::Ipv4Addr) => NetEditField::Ipv4Gw,
                         ("manual", NetEditField::Ipv4Gw) => NetEditField::Dns,
-                        ("manual", NetEditField::Dns) => NetEditField::Ipv4Addr,
+                        (_, NetEditField::Dns) => NetEditField::Extra(0),
+                        (_, NetEditField::Extra(i)) if i < 4 => NetEditField::Extra(i + 1),
+                        ("manual", NetEditField::Extra(_)) => NetEditField::Ipv4Addr,
                         (_, _) => NetEditField::Dns,
                     };
                     cx.notify();
@@ -886,6 +800,7 @@ impl ChoView {
                         NetEditField::Ipv4Addr => &mut ed.ipv4_addr,
                         NetEditField::Ipv4Gw => &mut ed.ipv4_gw,
                         NetEditField::Dns => &mut ed.dns,
+                        NetEditField::Extra(i) => &mut ed.advanced[i],
                     };
                     target.pop();
                     cx.notify();
@@ -895,6 +810,7 @@ impl ChoView {
                         NetEditField::Ipv4Addr => &mut ed.ipv4_addr,
                         NetEditField::Ipv4Gw => &mut ed.ipv4_gw,
                         NetEditField::Dns => &mut ed.dns,
+                        NetEditField::Extra(i) => &mut ed.advanced[i],
                     };
                     target.clear();
                     cx.notify();
@@ -910,6 +826,7 @@ impl ChoView {
                             NetEditField::Ipv4Addr => &mut ed.ipv4_addr,
                             NetEditField::Ipv4Gw => &mut ed.ipv4_gw,
                             NetEditField::Dns => &mut ed.dns,
+                            NetEditField::Extra(i) => &mut ed.advanced[i],
                         };
                         target.push_str(&pasted);
                         cx.notify();
@@ -923,6 +840,7 @@ impl ChoView {
                                     NetEditField::Ipv4Addr => &mut ed.ipv4_addr,
                                     NetEditField::Ipv4Gw => &mut ed.ipv4_gw,
                                     NetEditField::Dns => &mut ed.dns,
+                                    NetEditField::Extra(i) => &mut ed.advanced[i],
                                 };
                                 if target.len() < 64 {
                                     target.push_str(ch);
@@ -936,765 +854,55 @@ impl ChoView {
             return;
         }
 
-        if self.active_tab==ChoTab::Packages && !ctrl {
-            self.package_page=0;
+        if key == "escape" && self.pending_revert.is_some() {
+            self.revert_display_now(cx);
+            return;
+        }
+        if let Some(flag) = &self.flag {
+            if key != "escape"
+                && (flag == "netfilter-mode"
+                    || self
+                        .flags
+                        .iter()
+                        .any(|(k, _, _, boolean)| k == flag && *boolean))
+            {
+                return;
+            }
             match key {
-                "backspace"=>{self.package_query.pop();},
-                "escape" if !self.package_query.is_empty()=>self.package_query.clear(),
-                _=>if let Some(t)=&event.keystroke.key_char{self.package_query.push_str(t)}else{
-                    if key=="escape"{self.close_window(window,cx);}
-                    if key=="f5"{self.refresh_tab(ChoTab::Packages,cx);}
-                    return;
+                "escape" => self.flag = None,
+                "backspace" => {
+                    self.value.pop();
+                }
+                _ => {
+                    if let Some(c) = &event.keystroke.key_char {
+                        if !c.chars().any(char::is_control) {
+                            self.value.push_str(c)
+                        }
+                    }
                 }
             }
-            self.content_scroll.set_offset(gpui::point(px(0.),px(0.)));
-            cx.notify();return;
+            cx.notify();
+            return;
         }
-        if key=="p" && !ctrl {self.switch_tab(ChoTab::Packages,cx);return;}
+        if self.board_key(event, window, cx) {
+            return;
+        }
         // 3. Global keyboard shortcuts
         match key {
             "q" if ctrl => {
                 self.close_window(window, cx);
             }
             "escape" => {
-                if self.pending_revert.is_some() {
-                    self.revert_display_now(cx);
-                } else {
-                    self.close_window(window, cx);
-                }
+                self.close_window(window, cx);
             }
-            "f5" => {
-                self.refresh_tab(self.active_tab, cx);
-                self.show_toast(format!("Atualizando {}...", self.active_tab.label()), true, cx);
-            }
-            "1" => self.switch_tab(ChoTab::Themes, cx),
-            "2" => self.switch_tab(ChoTab::Visual, cx),
-            "3" => self.switch_tab(ChoTab::Display, cx),
-            "o" => self.switch_tab(ChoTab::Suite,cx),
-            "m" => self.switch_tab(ChoTab::Mixer,cx),
-            "4" => self.switch_tab(ChoTab::Audio, cx),
-            "5" => self.switch_tab(ChoTab::Network, cx),
-            "6" => self.switch_tab(ChoTab::Apps, cx),
-            "0" => self.switch_tab(ChoTab::User, cx),
-            "8" => self.switch_tab(ChoTab::Tail, cx),
-            "9" => self.switch_tab(ChoTab::About, cx),
-            "7" => self.switch_tab(ChoTab::System, cx),
+            "f5" => self.load_board(cx),
             "r" if ctrl => {
-                self.refresh_tab(self.active_tab, cx);
+                self.load_board(cx);
             }
             _ => {}
         }
     }
-
-    // =========================================================================
-    // ARDIA SIDEBAR & CHROME (canto superior esquerdo sempre com selo `cho`)
-    // =========================================================================
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let active_theme_name = self
-            .theme_reg
-            .find(self.theme_reg.theme_id_for(AppId::Cho))
-            .map(|t| t.name)
-            .unwrap_or_else(|| self.theme_reg.global.clone());
-
-        let mut nav = div().id("cho-nav-scroll").max_h(px(380.)).overflow_y_scroll().flex().flex_col().gap(px(4.0)).px(px(10.0)).pt(px(12.0));
-        for tab in ChoTab::ALL {
-            let active = self.active_tab == tab;
-            nav = nav.child(
-                div()
-                    .id(format!("nav-tab-{}", tab.tag())).flex_shrink_0()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.switch_tab(tab, cx);
-                    }))
-                    .cursor_pointer()
-                    .px(px(11.0))
-                    .py(px(8.0))
-                    .rounded(px(p.radius))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .border_l_2().border_color(if active{p.accent}else{p.rail})
-                    .bg(if active{p.bg}else{p.rail})
-                    .text_color(if active { p.accent } else { p.text })
-                    .when(!active, |el| {
-                        el.hover(move |s| s.bg(p.hover).border_color(p.border_subtle))
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(9.0))
-                            .child(div().text_size(okami_ui::typeface::text_px(13.0)).child(tab.icon()))
-                            .child(
-                                div()
-                                    .text_size(okami_ui::typeface::text_px(12.0))
-                                    .font_weight(if active {
-                                        FontWeight::BOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .child(tab.label()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(okami_ui::typeface::text_px(9.5))
-                            .px(px(5.0))
-                            .py(px(1.0))
-                            .rounded(px(5.0))
-                            .bg(if active { p.accent } else { p.surface })
-                            .text_color(if active { p.accent_fg } else { p.text_muted })
-                            .child(tab.key_num()),
-                    ),
-            );
-        }
-
-        div()
-            .w(px(208.0))
-            .flex_shrink_0()
-            .h_full()
-            .bg(rgba(0x00000000))
-            .flex()
-            .flex_col()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(14.0))
-                            .pt(px(14.0))
-                            .pb(px(12.0))
-                            .border_b_1()
-                            .border_color(p.border_subtle)
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(app_brand_badge(AppId::Cho, &p.raw))
-                                    .child(
-                                        div()
-                                            .px(px(6.0))
-                                            .py(px(1.5))
-                                            .rounded(px(99.0))
-                                            .bg(p.surface)
-                                            .border_1()
-                                            .border_color(p.border_subtle)
-                                            .text_size(okami_ui::typeface::text_px(9.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.text_muted)
-                                            .child("okami"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(okami_ui::typeface::text_px(10.0))
-                                    .text_color(p.text_muted)
-                                    .child(format!("Tema: {active_theme_name}")),
-                            ),
-                    )
-                    .child(nav),
-            )
-            .child(
-                div()
-                    .p(px(10.0))
-                    .border_t_1()
-                    .border_color(p.border_subtle)
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .id("btn-refresh-active")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_tab(this.active_tab, cx);
-                                this.show_toast("Dados atualizados", true, cx);
-                            }))
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .rounded(px(p.radius))
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .bg(p.bg)
-                            .hover(move |s| s.bg(p.hover).border_color(p.accent))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .child("󰑐 Atualizar")
-                            .child(div().text_size(okami_ui::typeface::text_px(10.0)).text_color(p.text_muted).child("F5")),
-                    )
-                    .child(
-                        div()
-                            .px(px(2.0))
-                            .text_size(okami_ui::typeface::text_px(10.0))
-                            .text_color(p.text_muted)
-                            .child("Esc  ·  Fechar"),
-                    ),
-            )
-    }
-
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let tab = self.active_tab;
-
-        div()
-            .id("cho-drag-header")
-            .w_full()
-            .px(px(20.0))
-            .py(px(13.0))
-            .bg(rgba(0x00000000))
-            .border_b_1()
-            .border_color(translucent_border(&p.raw))
-            .cursor_grab()
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
-            })
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().text_size(px(12.)).text_color(p.accent).child(format!("{}　/",tab.key_num())))
-                            .child(div().text_size(okami_ui::typeface::text_px(24.)).font_weight(FontWeight::MEDIUM).child(tab.label())
-                                .with_animation(format!("title-{}",tab.tag()),gpui::Animation::new(Duration::from_millis(210)),|d,t|d.opacity(0.4+0.6*t).pl(px(18.*(1.-t)*(1.-t))))),
-                    )
-                    .child(
-                        div()
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .text_color(p.text_muted)
-                            .child(tab.subtitle()),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .when_some(self.busy_label.clone(), |el, msg| {
-                        el.child(
-                            div()
-                                .px(px(9.0))
-                                .py(px(4.0))
-                                .rounded(px(99.0))
-                                .bg(translucent_surface(&p.raw))
-                                .border_1()
-                                .border_color(translucent_border(&p.raw))
-                                .text_size(okami_ui::typeface::text_px(10.5))
-                                .child(format!("󰔟 {msg}")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("btn-close-window")
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_window(window, cx);
-                            }))
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(99.0))
-                            .border_1()
-                            .border_color(translucent_border(&p.raw))
-                            .bg(translucent_surface(&p.raw))
-                            .hover(move |s| s.bg(p.hover).border_color(p.border).text_color(p.text))
-                            .text_size(okami_ui::typeface::text_px(12.0))
-                            .text_color(p.text_muted)
-                            .child("✕"),
-                    ),
-            )
-    }
-
-    // =========================================================================
-    // TAB 1: ESTÚDIO DE TEMAS OKAMI (10 temas + por app independente + prévia)
-    // =========================================================================
-
-    fn render_themes_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-        let all_themes = self.theme_reg.all_themes();
-        let staged_spec: ThemeSpec = self
-            .theme_reg
-            .find(&self.theme_preview_id)
-            .unwrap_or_else(|| self.theme_reg.resolve_for(self.theme_preview_app));
-
-        let saved_id_for_target = match self.theme_target_app {
-            Some(app) => self.theme_reg.theme_id_for(app).to_string(),
-            None => self.theme_reg.global.clone(),
-        };
-        let is_same_as_saved = saved_id_for_target.eq_ignore_ascii_case(&staged_spec.id);
-        let has_override = self
-            .theme_target_app
-            .is_some_and(|a| self.theme_reg.has_override(a));
-
-        // 1. Seletor de Alvo: Global ou cada um dos 9 apps independentemente
-        let is_global = self.theme_target_app.is_none();
-        let mut target_strip = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .id("theme-target-global")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.select_theme_target(None, cx);
-                    }))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(99.0))
-                    .border_1()
-                    .border_color(if is_global { p.accent } else { p.border_subtle })
-                    .bg(if is_global { p.accent } else { p.surface })
-                    .text_color(if is_global { p.accent_fg } else { p.text })
-                    .text_size(okami_ui::typeface::text_px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child("✦ Global (Suíte)"),
-            );
-
-        for app in AppId::ALL {
-            let active = self.theme_target_app == Some(app);
-            let app_spec = self.theme_reg.resolve_for(app);
-            let app_has_ov = self.theme_reg.has_override(app);
-            let dot_col = rgb(app_spec.accent);
-
-            target_strip = target_strip.child(
-                div()
-                    .id(format!("theme-target-{}", app.key()))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.select_theme_target(Some(app), cx);
-                    }))
-                    .cursor_pointer()
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(99.0))
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.selected } else { p.surface })
-                    .text_color(if active { p.accent } else { p.text })
-                    .hover(move |s| if active { s } else { s.bg(p.hover).border_color(p.border) })
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(99.0)).bg(dot_col))
-                    .child(
-                        div()
-                            .text_size(okami_ui::typeface::text_px(10.5))
-                            .font_weight(if active { FontWeight::BOLD } else { FontWeight::MEDIUM })
-                            .child(if app_has_ov {
-                                format!("{}*", app.display_name())
-                            } else {
-                                app.display_name().to_string()
-                            }),
-                    ),
-            );
-        }
-
-        // 2. Palco de Prévia ao Vivo (layout real do aplicativo antes de trocar!)
-        let preview_app = self.theme_target_app.unwrap_or(self.theme_preview_app);
-        let preview_widget = render_app_theme_preview(preview_app, &staged_spec);
-
-        let mut preview_app_switcher = div().flex().flex_wrap().items_center().gap(px(4.0));
-        if self.theme_target_app.is_none() {
-            preview_app_switcher = preview_app_switcher.child(
-                div()
-                    .text_size(okami_ui::typeface::text_px(9.5))
-                    .text_color(p.text_muted)
-                    .mr(px(4.0))
-                    .child("Prévia do app:"),
-            );
-            for app in AppId::ALL {
-                let sel = self.theme_preview_app == app;
-                preview_app_switcher = preview_app_switcher.child(
-                    div()
-                        .id(format!("theme-prev-app-{}", app.key()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.theme_preview_app = app;
-                            cx.notify();
-                        }))
-                        .cursor_pointer()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(6.0))
-                        .bg(if sel { p.accent } else { p.surface })
-                        .text_color(if sel { p.accent_fg } else { p.text_muted })
-                        .text_size(okami_ui::typeface::text_px(9.5))
-                        .font_weight(if sel { FontWeight::BOLD } else { FontWeight::NORMAL })
-                        .child(app.display_name()),
-                );
-            }
-        }
-
-        let polarity_tag = match staged_spec.polarity {
-            ThemePolarity::Dark => "Escuro",
-            ThemePolarity::Light => "Claro",
-        };
-        let target_desc = match self.theme_target_app {
-            Some(app) => format!("{} · {}", app.display_name(), app.role_pt()),
-            None => "Toda a suíte Okami (Global)".to_string(),
-        };
-
-        let swatches_row = div()
-            .flex()
-            .items_center()
-            .gap(px(5.0))
-            .children(
-                [
-                    ("Rail", staged_spec.rail),
-                    ("Card", staged_spec.bg),
-                    ("Surf", staged_spec.surface),
-                    ("Acento", staged_spec.accent),
-                    ("Texto", staged_spec.text),
-                ]
-                .into_iter()
-                .map(|(lbl, hex)| {
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(6.0))
-                        .py(px(2.5))
-                        .rounded(px(6.0))
-                        .bg(p.bg)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .child(
-                            div()
-                                .w(px(10.0))
-                                .h(px(10.0))
-                                .rounded(px(99.0))
-                                .bg(rgb(hex))
-                                .border_1()
-                                .border_color(p.border_subtle),
-                        )
-                        .child(div().text_size(okami_ui::typeface::text_px(9.0)).text_color(p.text_muted).child(lbl))
-                }),
-            );
-
-        let mut action_btns = div().flex().flex_wrap().items_center().gap(px(8.0));
-        if let Some(app) = self.theme_target_app {
-            action_btns = action_btns
-                .child(
-                    div()
-                        .id("theme-apply-app")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.apply_theme_to_target(false, cx);
-                        }))
-                        .cursor_pointer()
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(px(p.radius))
-                        .bg(p.accent)
-                        .text_color(p.accent_fg)
-                        .text_size(okami_ui::typeface::text_px(11.0))
-                        .font_weight(FontWeight::BOLD)
-                        .child(format!("✓ Aplicar só no {}", app.display_name())),
-                )
-                .child(
-                    div()
-                        .id("theme-apply-all-from-app")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.apply_theme_to_target(true, cx);
-                        }))
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(p.radius))
-                        .bg(p.bg)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .hover(move |s| s.bg(p.hover).border_color(p.accent))
-                        .text_size(okami_ui::typeface::text_px(10.5))
-                        .child("Aplicar na suíte inteira"),
-                );
-            if has_override {
-                action_btns = action_btns.child(
-                    div()
-                        .id("theme-reset-app-global")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.reset_target_to_global(app, cx);
-                        }))
-                        .cursor_pointer()
-                        .px(px(10.0))
-                        .py(px(6.0))
-                        .rounded(px(p.radius))
-                        .bg(p.bg)
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .hover(move |s| s.bg(p.hover).border_color(p.border))
-                        .text_size(okami_ui::typeface::text_px(10.5))
-                        .text_color(p.text_muted)
-                        .child("↺ Seguir global"),
-                );
-            }
-        } else {
-            action_btns = action_btns.child(
-                div()
-                    .id("theme-apply-global")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.apply_theme_to_target(true, cx);
-                    }))
-                    .cursor_pointer()
-                    .px(px(14.0))
-                    .py(px(6.0))
-                    .rounded(px(p.radius))
-                    .bg(p.accent)
-                    .text_color(p.accent_fg)
-                    .text_size(okami_ui::typeface::text_px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .child(if is_same_as_saved {
-                        "✓ Tema global ativo (Reaplicar bordas)"
-                    } else {
-                        "✓ Aplicar em toda a suíte"
-                    }),
-            );
-        }
-
-        let stage_card = div()
-            .w_full()
-            .p(px(14.0))
-            .rounded(px(p.card_radius))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(okami_ui::typeface::text_px(13.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(format!("{} — {}", staged_spec.name, target_desc)),
-                            )
-                            .child(
-                                div()
-                                    .px(px(7.0))
-                                    .py(px(1.5))
-                                    .rounded(px(99.0))
-                                    .bg(p.bg)
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .text_size(okami_ui::typeface::text_px(9.5))
-                                    .text_color(p.text_muted)
-                                    .child(polarity_tag),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(99.0))
-                            .bg(if is_same_as_saved { p.selected } else { p.bg })
-                            .border_1()
-                            .border_color(if is_same_as_saved { p.ok } else { p.accent })
-                            .text_size(okami_ui::typeface::text_px(9.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if is_same_as_saved { p.ok } else { p.accent })
-                            .child(if is_same_as_saved {
-                                "✓ ATIVO"
-                            } else {
-                                "PRÉVIA · NÃO APLICADO"
-                            }),
-                    ),
-            )
-            .child(preview_widget)
-            .when(self.theme_target_app.is_none(), |el| el.child(preview_app_switcher))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(swatches_row)
-                    .child(action_btns),
-            );
-
-        // 3. Catálogo dos 10 temas (5 Escuros + 5 Claros) + Customizados Lua
-        let render_theme_card = |spec: &ThemeSpec, cx: &mut Context<Self>| {
-            let tid = spec.id.clone();
-            let is_staged = self.theme_preview_id.eq_ignore_ascii_case(&spec.id);
-            let is_saved = saved_id_for_target.eq_ignore_ascii_case(&spec.id);
-            let rail_c = rgb(spec.rail);
-            let bg_c = rgb(spec.bg);
-            let surf_c = rgb(spec.surface);
-            let acc_c = rgb(spec.accent);
-
-            div()
-                .id(format!("theme-card-{}", spec.id))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.theme_preview_id = tid.clone();
-                    cx.notify();
-                }))
-                .cursor_pointer()
-                .w(px(134.0))
-                .p(px(8.0))
-                .rounded(px(p.radius))
-                .bg(if is_staged { p.selected } else { p.bg })
-                .border_1()
-                .border_color(if is_staged { p.accent } else { p.border_subtle })
-                .hover(move |s| if is_staged { s } else { s.bg(p.hover).border_color(p.border) })
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(
-                    // Mini 4-layer color strip
-                    div()
-                        .w_full()
-                        .h(px(22.0))
-                        .rounded(px(6.0))
-                        .overflow_hidden()
-                        .border_1()
-                        .border_color(p.border_subtle)
-                        .flex()
-                        .child(div().flex_1().h_full().bg(rail_c))
-                        .child(div().flex_1().h_full().bg(bg_c))
-                        .child(div().flex_1().h_full().bg(surf_c))
-                        .child(div().w(px(24.0)).h_full().bg(acc_c)),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(okami_ui::typeface::text_px(11.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(if is_staged { p.accent } else { p.text })
-                                .child(spec.name.clone()),
-                        )
-                        .when(is_saved, |el| {
-                            el.child(
-                                div()
-                                    .text_size(okami_ui::typeface::text_px(9.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.ok)
-                                    .child("●"),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .text_size(okami_ui::typeface::text_px(9.5))
-                        .text_color(p.text_muted)
-                        .overflow_x_hidden()
-                        .whitespace_nowrap()
-                        .child(spec.subtitle.clone()),
-                )
-        };
-
-        let dark_themes: Vec<&ThemeSpec> = all_themes
-            .iter()
-            .filter(|t| t.polarity == ThemePolarity::Dark)
-            .collect();
-        let light_themes: Vec<&ThemeSpec> = all_themes
-            .iter()
-            .filter(|t| t.polarity == ThemePolarity::Light)
-            .collect();
-
-        let mut dark_grid = div().flex().flex_wrap().gap(px(8.0));
-        for spec in &dark_themes {
-            dark_grid = dark_grid.child(render_theme_card(spec, cx));
-        }
-
-        let mut light_grid = div().flex().flex_wrap().gap(px(8.0));
-        for spec in &light_themes {
-            light_grid = light_grid.child(render_theme_card(spec, cx));
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .text_size(okami_ui::typeface::text_px(10.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_muted)
-                            .child("SELECIONE O ALVO (GLOBAL OU CADA APP INDEPENDENTE · * = TEMA PRÓPRIO)"),
-                    )
-                    .child(target_strip),
-            )
-            .child({
-                let prefs=okami_ui::typeface::Typography::current();
-                let mut row=div().flex().flex_wrap().gap_4();
-                for (group,(title,choices)) in [("Fonte",["Mono","Sans","Serifada","Typewriter"]),("Tamanho",["100%","110%","120%","130%"]),("Cor do texto",["Tema","Branco","Preto","Creme"])].into_iter().enumerate(){
-                    let index=[prefs.font,prefs.size,prefs.color][group];
-                    let mut field=div().w(px(164.)).flex().flex_col().gap_1().child(div().text_size(px(11.)).text_color(p.text_muted).child(title))
-                        .child(div().id(("type-select",group)).cursor_pointer().py_1().border_b_1().border_color(p.border_subtle).child(format!("{}    ▾",choices[index])).on_click(cx.listener(move|this,_,_,cx|{this.font_menu=if this.font_menu==Some(group){None}else{Some(group)};cx.notify();})));
-                    if self.font_menu==Some(group){
-                        for (idx,label) in choices.into_iter().enumerate(){
-                            field=field.child(div().id(("font-item",group*4+idx)).cursor_pointer().p_1().hover(move|s|s.bg(p.hover)).child(label).on_click(cx.listener(move|this,_,_,cx|{
-                                let mut next=prefs;
-                                match group{0=>next.font=idx,1=>next.size=idx,_=>next.color=idx}
-                                this.font_menu=None;
-                                if let Err(e)=next.save(){this.show_toast(e.to_string(),false,cx)}
-                                cx.notify();
-                            })));
-                        }
-                    }
-                    row=row.child(field);
-                }
-                row
-            })
-            .child(stage_card)
-            .child(self.section_heading("TEMAS ESCUROS", dark_themes.len()))
-            .child(dark_grid)
-            .child(self.section_heading("TEMAS CLAROS", light_themes.len()))
-            .child(light_grid)
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .rounded(px(p.radius))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .text_size(okami_ui::typeface::text_px(10.0))
-                    .text_color(p.text_muted)
-                    .child("Motor Lua 5.4: escolhas salvas atomicamente em ~/.config/okami/overrides.lua · crie temas próprios em ~/.config/okami/init.lua"),
-            )
-    }
-
-    // =========================================================================
-    // TAB 1: REDE
-    // =========================================================================
-
-    fn render_network_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn network_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
 
         if !self.net_loaded {
@@ -1717,9 +925,8 @@ impl ChoView {
         // 1. Safe Network Tools bar
         let tools_bar = div()
             .w_full()
-            .p(px(12.0))
-            .bg(p.surface)
-            .border_1()
+            .py_2()
+            .border_t_1()
             .border_color(p.border_subtle)
             .flex()
             .flex_col()
@@ -1727,24 +934,26 @@ impl ChoView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_size(okami_ui::typeface::text_px(11.0))
                             .font_weight(FontWeight::BOLD)
-                            .child("󰒓 FERRAMENTAS DE DIAGNÓSTICO SEGURO"),
+                            .child("Diagnóstico"),
                     )
                     .child(
                         div()
                             .text_size(okami_ui::typeface::text_px(10.0))
                             .text_color(p.ok)
-                            .child("✓ Guardrail ativo (sem EEE / auto-neg destrutivo)"),
+                            .child(""),
                     ),
             )
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .flex_wrap()
                     .gap(px(6.0))
                     .child(self.tool_btn(
@@ -1789,8 +998,8 @@ impl ChoView {
         if self.net.interfaces.is_empty() {
             iface_list = iface_list.child(
                 div()
-                    .p(px(12.0))
-                    .border_1()
+                    .py_2()
+                    .border_t_1()
                     .border_color(p.border_subtle)
                     .text_size(okami_ui::typeface::text_px(12.0))
                     .text_color(p.text_muted)
@@ -1804,14 +1013,208 @@ impl ChoView {
 
         // 3. Saved NM Profiles
         let mut prof_list = div().flex().flex_col().gap(px(6.0));
+        let mut add = div().flex().flex_wrap().gap_1();
+        for (security, label) in [
+            ("ethernet", "+ Ethernet"),
+            ("wpa-psk", "+ WPA2 pessoal"),
+            ("sae", "+ WPA3 pessoal"),
+            ("owe", "+ OWE"),
+            ("peap", "+ PEAP · MSCHAPv2"),
+            ("ttls", "+ TTLS · PAP"),
+            ("tls", "+ EAP-TLS"),
+        ] {
+            add = add.child(
+                self.button(format!("new-{security}"), label, cx, move |v, _| {
+                    v.net_editor = None;
+                    v.flag = None;
+                    v.profile_action = Some(ProfileAction::Create {
+                        security,
+                        enterprise: Default::default(),
+                        target: None,
+                        field: 0,
+                        name: String::new(),
+                    });
+                }),
+            );
+        }
+        prof_list = prof_list.child(add);
+        if let Some(action) = &self.profile_action {
+            let editing = matches!(
+                action,
+                ProfileAction::Create {
+                    target: Some(_),
+                    ..
+                }
+            );
+            if let ProfileAction::Create {
+                target: Some(_),
+                name,
+                security,
+                ..
+            } = action
+            {
+                prof_list=prof_list.child(format!("{name} · {} · A troca substitui a autenticação e remove as credenciais salvas. O SSID e o IP serão mantidos.",security.to_uppercase()));
+            }
+            let (prompt, confirm) = match action {
+                ProfileAction::Create {
+                    security,
+                    name,
+                    enterprise,
+                    field,
+                    ..
+                } if matches!(*security, "peap" | "ttls" | "tls") => {
+                    for (i, (label, value)) in [
+                        ("SSID", name),
+                        ("Identidade", &enterprise[0]),
+                        ("Domínio do servidor", &enterprise[1]),
+                        ("CA · vazio usa o sistema", &enterprise[2]),
+                        ("Certificado do cliente", &enterprise[3]),
+                        ("Chave privada · caminho", &enterprise[4]),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    .take(if *security == "tls" { 6 } else { 4 })
+                    .skip(usize::from(editing))
+                    {
+                        prof_list = prof_list.child(self.button(
+                            format!("eap-{i}"),
+                            format!("{label}  {value}{}", if *field == i { "│" } else { "" }),
+                            cx,
+                            move |v, _| {
+                                if let Some(ProfileAction::Create { field, .. }) =
+                                    &mut v.profile_action
+                                {
+                                    *field = i;
+                                }
+                            },
+                        ));
+                    }
+                    (
+                        format!(
+                            "{} · Caminhos absolutos · senha não armazenada",
+                            security.to_uppercase()
+                        ),
+                        "Criar sem ativar",
+                    )
+                }
+                ProfileAction::Create {
+                    target: Some(_), ..
+                } => (String::new(), "Substituir autenticação"),
+                ProfileAction::Create { security, name, .. } => (
+                    format!(
+                        "{}  {}│",
+                        if *security != "ethernet" {
+                            "SSID"
+                        } else {
+                            "Nome da conexão"
+                        },
+                        name
+                    ),
+                    "Criar sem ativar",
+                ),
+                ProfileAction::Delete { name, .. } => (
+                    format!("Excluir definitivamente o perfil {name}?"),
+                    "Confirmar exclusão",
+                ),
+            };
+            let confirm = if editing {
+                "Substituir autenticação"
+            } else {
+                confirm
+            };
+            prof_list = prof_list.child(prompt).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .child(
+                        self.button("profile-cancel".into(), "Cancelar", cx, |v, _| {
+                            v.profile_action = None
+                        }),
+                    )
+                    .child(self.button("profile-confirm".into(), confirm, cx, |v, cx| {
+                        let Some(action) = v.profile_action.take() else {
+                            return;
+                        };
+                        cx.spawn(async move |this, cx| {
+                            let result = cx
+                                .background_executor()
+                                .spawn(async move { action.run() })
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                let ok = result.is_ok();
+                                view.show_toast(result.unwrap_or_else(|e| e), ok, cx);
+                                view.refresh_data(ChoTab::Network, cx);
+                            });
+                        })
+                        .detach();
+                    })),
+            );
+        }
         for prof in &self.net.profiles {
             prof_list = prof_list.child(self.render_nm_profile_row(prof, cx));
+            if let Some(ed) = self
+                .net_editor
+                .as_ref()
+                .filter(|e| e.original.uuid == prof.uuid)
+            {
+                prof_list = prof_list.child(self.profile_fields(ed, cx));
+                if prof.wifi && !prof.active {
+                    let mut choices = div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child("Trocar autenticação");
+                    for (security, label) in [
+                        ("wpa-psk", "WPA2"),
+                        ("sae", "WPA3"),
+                        ("owe", "OWE"),
+                        ("peap", "PEAP"),
+                        ("ttls", "TTLS"),
+                        ("tls", "EAP-TLS"),
+                    ] {
+                        let uuid = prof.uuid.clone();
+                        let name = prof.name.clone();
+                        choices = choices.child(self.button(
+                            format!("security-{uuid}-{security}"),
+                            label,
+                            cx,
+                            move |v, _| {
+                                v.net_editor = None;
+                                v.profile_action = Some(ProfileAction::Create {
+                                    security,
+                                    name: name.clone(),
+                                    enterprise: Default::default(),
+                                    target: Some(uuid.clone()),
+                                    field: 1,
+                                });
+                            },
+                        ));
+                    }
+                    prof_list = prof_list.child(choices);
+                }
+                if !prof.active {
+                    let uuid = prof.uuid.clone();
+                    let name = prof.name.clone();
+                    prof_list = prof_list.child(self.button(
+                        format!("delete-{uuid}"),
+                        "Excluir perfil…",
+                        cx,
+                        move |v, _| {
+                            v.net_editor = None;
+                            v.profile_action = Some(ProfileAction::Delete {
+                                uuid: uuid.clone(),
+                                name: name.clone(),
+                            });
+                        },
+                    ));
+                }
+            }
         }
         if self.net.profiles.is_empty() {
             prof_list = prof_list.child(
                 div()
-                    .p(px(10.0))
-                    .border_1()
+                    .py_2()
+                    .border_t_1()
                     .border_color(p.border_subtle)
                     .text_size(okami_ui::typeface::text_px(11.0))
                     .text_color(p.text_muted)
@@ -1827,32 +1230,13 @@ impl ChoView {
             .child(self.section_heading("INTERFACES DE HARDWARE", self.net.interfaces.len()))
             .child(iface_list)
             .child(self.section_heading("PERFIS SALVOS (NETWORKMANAGER)", self.net.profiles.len()))
-            .child(self.tool_btn("edit-network","Criar, editar ou excluir conexões…",cx.listener(|this,_,_,cx|{
-                if let Err(e)=Command::new("nm-connection-editor").spawn(){this.show_toast(e.to_string(),false,cx);}
-            })))
             .child(prof_list)
-            .when(!self.net.bluetooth.is_empty(),|d|{
-                let mut list=div().flex().flex_col().gap_3().child("Bluetooth");
-                for (i,dev) in self.net.bluetooth.iter().enumerate(){
-                    let device=dev.clone();
-                    let action=match (dev.adapter,dev.connected){(true,true)=>"Desligar",(true,false)=>"Ligar",(false,true)=>"Desconectar",_=>"Conectar"};
-                    list=list.child(div().flex().justify_between().child(dev.label.clone()).child(self.tool_btn(("bt",i),action,cx.listener(move|_,_,_,cx|{
-                        let target=device.clone();
-                        cx.spawn(async move|this,cx|{
-                            let result=cx.background_executor().spawn(async move{crate::bluetooth::toggle(target)}).await;
-                            let _=this.update(cx,|view,cx|{
-                                if let Err(e)=result{view.show_toast(e,false,cx);}
-                                view.refresh_tab(ChoTab::Network,cx);
-                            });
-                        }).detach();
-                    }))));
-                }
-                d.child(list).child(self.tool_btn("edit-bt","Bluetooth · dispositivos e pareamento",cx.listener(|this,_,_,cx|{
-                if let Err(e)=Command::new("blueman-manager").spawn(){this.show_toast(format!("Instale o Blueman para parear dispositivos. {e}"),false,cx);}
-            })))})
     }
-
-    fn render_interface_card(&self, iface: &NetInterface, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_interface_card(
+        &self,
+        iface: &NetInterface,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = self.palette;
         let icon = if iface.kind == "Wi-Fi" {
             "󰖩"
@@ -1901,7 +1285,11 @@ impl ChoView {
         div()
             .w_full()
             .border_1()
-            .border_color(if iface.is_up { p.border } else { p.border_subtle })
+            .border_color(if iface.is_up {
+                p.border
+            } else {
+                p.border_subtle
+            })
             .bg(p.bg)
             .flex()
             .flex_col()
@@ -1909,7 +1297,11 @@ impl ChoView {
                 div()
                     .px(px(12.0))
                     .py(px(9.0))
-                    .bg(if iface.is_up { p.surface } else { p.surface_alt })
+                    .bg(if iface.is_up {
+                        p.surface
+                    } else {
+                        p.surface_alt
+                    })
                     .border_b_1()
                     .border_color(p.border_subtle)
                     .flex()
@@ -1920,7 +1312,11 @@ impl ChoView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().text_size(okami_ui::typeface::text_px(14.0)).child(icon))
+                            .child(
+                                div()
+                                    .text_size(okami_ui::typeface::text_px(14.0))
+                                    .child(icon),
+                            )
                             .child(
                                 div()
                                     .text_size(okami_ui::typeface::text_px(13.0))
@@ -2045,7 +1441,7 @@ impl ChoView {
                                         match res {
                                             Ok(m) => {
                                                 view.show_toast(m, true, cx);
-                                                view.refresh_tab(ChoTab::Network, cx);
+                                                view.refresh_data(ChoTab::Network, cx);
                                             }
                                             Err(e) => view.show_toast(e, false, cx),
                                         }
@@ -2078,7 +1474,11 @@ impl ChoView {
             .px(px(12.0))
             .py(px(9.0))
             .border_1()
-            .border_color(if prof.active { p.border } else { p.border_subtle })
+            .border_color(if prof.active {
+                p.border
+            } else {
+                p.border_subtle
+            })
             .bg(p.bg)
             .flex()
             .items_center()
@@ -2145,7 +1545,7 @@ impl ChoView {
                                     match res {
                                         Ok(m) => {
                                             view.show_toast(m, true, cx);
-                                            view.refresh_tab(ChoTab::Network, cx);
+                                            view.refresh_data(ChoTab::Network, cx);
                                         }
                                         Err(e) => view.show_toast(e, false, cx),
                                     }
@@ -2164,11 +1564,7 @@ impl ChoView {
             )
     }
 
-    // =========================================================================
-    // TAB 2: ÁUDIO
-    // =========================================================================
-
-    fn render_audio_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn pipewire_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
 
         if !self.audio_loaded {
@@ -2181,7 +1577,11 @@ impl ChoView {
         // 1. PipeWire Tools & Anti-Stutter Quantum Bar
         let cur_min_q = self.audio.min_quantum.as_str();
         let mut quantum_row = div().flex().items_center().gap(px(5.0));
-        for (val, label) in [(32u32, "32 Padrão"), (512u32, "512 Estável"), (1024u32, "1024 Anti-Stutter")] {
+        for (val, label) in [
+            (32u32, "32 Padrão"),
+            (512u32, "512 Estável"),
+            (1024u32, "1024 Anti-Stutter"),
+        ] {
             let active = cur_min_q == val.to_string();
             quantum_row = quantum_row.child(
                 div()
@@ -2195,6 +1595,10 @@ impl ChoView {
                             Err(e) => this.show_toast(e, false, cx),
                         }
                     }))
+                    .tab_index(0)
+                    .min_h(px(40.))
+                    .min_w(px(40.))
+                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
                     .px(px(10.0))
                     .py(px(4.0))
@@ -2204,36 +1608,42 @@ impl ChoView {
                     .bg(if active { p.accent } else { p.bg })
                     .text_color(if active { p.accent_fg } else { p.text })
                     .text_size(okami_ui::typeface::text_px(10.5))
-                    .font_weight(if active { FontWeight::BOLD } else { FontWeight::NORMAL })
-                    .when(!active, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
+                    .font_weight(if active {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(p.hover).border_color(p.border))
+                    })
                     .child(label),
             );
         }
 
         let pw_tools = div()
             .w_full()
-            .p(px(13.0))
-            .rounded(px(p.card_radius))
-            .bg(translucent_surface(&p.raw))
-            .border_1()
-            .border_color(translucent_border(&p.raw))
+            .py_2()
+            .border_t_1()
+            .border_color(p.border_subtle)
             .flex()
             .flex_col()
             .gap(px(8.0))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .child(
                         div()
                             .text_size(okami_ui::typeface::text_px(11.0))
                             .font_weight(FontWeight::BOLD)
-                            .child("󰒓 FERRAMENTAS & ESTABILIDADE PIPEWIRE"),
+                            .child("PipeWire"),
                     )
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(self.badge_muted(format!("{} Hz", self.audio.sample_rate)))
@@ -2245,12 +1655,14 @@ impl ChoView {
                 div()
                     .flex()
                     .flex_wrap()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .flex_wrap()
                             .gap(px(6.0))
                             .child(self.tool_btn(
@@ -2288,7 +1700,7 @@ impl ChoView {
                                             match res {
                                                 Ok(m) => {
                                                     view.show_toast(m, true, cx);
-                                                    view.refresh_tab(ChoTab::Audio, cx);
+                                                    view.refresh_data(ChoTab::Audio, cx);
                                                 }
                                                 Err(e) => view.show_toast(e, false, cx),
                                             }
@@ -2316,6 +1728,7 @@ impl ChoView {
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
@@ -2328,397 +1741,32 @@ impl ChoView {
                     .child(quantum_row),
             );
 
-        // 2. Output Sinks
-        let mut sinks_col = div().flex().flex_col().gap(px(8.0));
-        for (idx, dev) in self.audio.sinks.iter().enumerate() {
-            if self.show_outputs || dev.is_default || self.audio.streams.iter().any(|st|st.sink_id==dev.id){
-                sinks_col = sinks_col.child(self.render_audio_device_card(dev, idx, false, cx));
-            }
-        }
-
-        // 3. Per-App Streams
-        let mut streams_col = div().flex().flex_col().gap(px(6.0));
-        if self.audio.streams.is_empty() {
-            streams_col = streams_col.child(
-                div()
-                    .px(px(12.0))
-                    .py(px(10.0))
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface_alt)
-                    .text_size(okami_ui::typeface::text_px(11.0))
-                    .text_color(p.text_muted)
-                    .child("Nenhum aplicativo reproduzindo áudio neste momento (abra música, vídeo ou Discord e aperte F5)."),
-            );
-        } else {
-            for (idx, st) in self.audio.streams.iter().enumerate() {
-                streams_col = streams_col.child(self.render_audio_stream_row(st, idx, cx));
-            }
-        }
-
-        // 4. Input Sources
-        if self.active_tab == ChoTab::Mixer {
-            return div().flex().flex_col().gap_3().child(streams_col)
-                .child(self.tool_btn("audio-settings","Configurar áudio",cx.listener(|this,_,_,cx|this.switch_tab(ChoTab::Audio,cx))));
-        }
-        let mut sources_col = div().flex().flex_col().gap(px(8.0));
-        for (idx, dev) in self.audio.sources.iter().enumerate() {
-            sources_col = sources_col.child(self.render_audio_device_card(dev, idx, true, cx));
-        }
-
-        // 5. Sound Card Profiles
         let mut cards_col = div().flex().flex_col().gap(px(8.0));
         for card in &self.audio.cards {
             if !card.profiles.is_empty() {
                 cards_col = cards_col.child(self.render_audio_card_profiles(card, cx));
             }
         }
-
         div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
-            .child(div().id("auto-route").cursor_pointer().text_color(p.accent)
-                .child(if self.auto_route{"☑ Permitir troca automática ao desconectar"}else{"☐ Permitir troca automática ao desconectar"})
-                .on_click(cx.listener(|this,_,_,cx|{
-                    if write_atomic_str(&okami_core::lua_config::config_dir().join("auto-route"),if this.auto_route{"0"}else{"1"}).is_ok(){this.auto_route=!this.auto_route;cx.notify();}
-                    else{this.show_toast("Falha ao salvar preferência",false,cx);}
-                })))
-            .child({
-                let mut row=div().flex().flex_wrap().gap_3().child("Medidor");
-                for (i,label) in crate::meter::STYLES.into_iter().enumerate(){
-                    row=row.child(div().id(("meter",i)).cursor_pointer().text_color(if i==self.meter_style{p.accent}else{p.text_muted}).child(label)
-                        .on_click(cx.listener(move|this,_,_,cx|{
-                            if write_atomic_str(&crate::meter::path(),label).is_ok(){this.meter_style=i;cx.notify();}
-                            else{this.show_toast("Falha ao salvar medidor",false,cx);}
-                        })));
-                }
-                row
-            })
-            .child(div().id("audio-boost").cursor_pointer().text_color(p.accent)
-                .on_click(cx.listener(|this,_,_,cx|{let next=!this.boost;
-                    if write_atomic_str(&runtime_pid_file("okami-audio").with_extension("boost"),if next{"1"}else{"0"}).is_ok(){this.boost=next;}else{this.show_toast("Não foi possível salvar a amplificação",false,cx);}
-                    cx.notify();}))
-                .child(if self.boost{"☑ Amplificação até 200% · risco de distorção"}else{"☐ Permitir amplificação até 200% nesta sessão"}))
-            .child(self.tool_btn("follow-default","Mover reproduções atuais para a saída padrão",cx.listener(|this,_,_,cx|{
-                if let Some(sink)=this.audio.sinks.iter().find(|s|s.is_default){
-                    let failed=this.audio.streams.iter().filter(|st|st.sink_id!=sink.id && move_stream_to_sink(st.id,&sink.name).is_err()).count();
-                    this.show_toast(if failed==0{"Roteamento atualizado"}else{"Alguns aplicativos recusaram a mudança"},failed==0,cx);
-                    this.refresh_tab(ChoTab::Audio,cx);
-                }
-            })))
-            .child(self.section_heading("SAÍDAS DE ÁUDIO (FONES / CAIXAS)", self.audio.sinks.len()))
-            .child(sinks_col)
-            .child(self.tool_btn("more-outputs",if self.show_outputs{"Mostrar apenas as saídas em uso"}else{"+ Adicionar saída · ver dispositivos disponíveis"},cx.listener(|this,_,_,cx|{
-                this.show_outputs=!this.show_outputs;
-                this.refresh_tab(ChoTab::Audio,cx);cx.notify();
-            })))
-            .child(self.section_heading("MIXER POR APLICATIVO", self.audio.streams.len()))
-            .child(streams_col)
-            .child(self.section_heading("ENTRADAS / MICROFONES", self.audio.sources.len()))
-            .child(sources_col)
-            .child(self.section_heading("PERFIS DE PLACA DE SOM", self.audio.cards.len()))
-            .child(cards_col)
+            .gap_2()
             .child(pw_tools)
+            .child(cards_col)
     }
-
-    fn render_audio_device_card(
-        &self,
-        dev: &AudioDevice,
-        idx: usize,
-        is_source: bool,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let p = self.palette;
-        let kind_tag = if is_source { "src" } else { "snk" };
-        let icon = if is_source {
-            if dev.muted { "󰍭" } else { "󰍬" }
-        } else if dev.muted {
-            "󰝟"
+    fn adjust_stream(&mut self, id: u32, pct: u32, cx: &mut Context<Self>) {
+        let value = pct.min(if self.board.get("Amplificação") == Some(1) {
+            200
         } else {
-            "󰕾"
-        };
-
-        let limit=if self.boost && !is_source {200}else{100};
-        let clamped_pct = dev.volume_pct.min(limit);
-        let name_def = dev.name.clone();
-        let name_mute = dev.name.clone();
-        let name_dn = dev.name.clone();
-        let name_up = dev.name.clone();
-        let cur_vol = clamped_pct;
-
-        div()
-            .w_full()
-            .p(px(12.0))
-            .rounded(px(p.card_radius))
-            .border_1()
-            .border_color(if dev.is_default { p.accent } else { p.border_subtle })
-            .bg(translucent_surface(&p.raw))
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child({let name=dev.name.clone();div().id(format!("mute-icon-{kind_tag}-{idx}")).cursor_pointer().text_size(okami_ui::typeface::text_px(16.)).child(icon).on_click(cx.listener(move |this,_,_,cx|{
-                                let result=if is_source{toggle_source_mute(&name)}else{toggle_sink_mute(&name)};
-                                match result{Ok(())=>this.refresh_tab(ChoTab::Audio,cx),Err(e)=>this.show_toast(e,false,cx)}
-                            }))})
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(
-                                        div()
-                                            .text_size(okami_ui::typeface::text_px(12.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(dev.description.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(okami_ui::typeface::text_px(10.0))
-                                            .text_color(p.text_muted)
-                                            .child(format!("#{} · {}", dev.id, dev.state)),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id(format!("aud-{kind_tag}-{idx}-mute"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let res = if is_source {
-                                            toggle_source_mute(&name_mute)
-                                        } else {
-                                            toggle_sink_mute(&name_mute)
-                                        };
-                                        if let Err(e) = res {
-                                            this.show_toast(e, false, cx);
-                                        } else {
-                                            let list = if is_source {
-                                                &mut this.audio.sources
-                                            } else {
-                                                &mut this.audio.sinks
-                                            };
-                                            if let Some(d) = list.iter_mut().find(|d| d.name == name_mute) {
-                                                d.muted = !d.muted;
-                                            }
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .border_1()
-                                    .border_color(if dev.muted { p.danger } else { p.border_subtle })
-                                    .bg(if dev.muted { p.danger_bg } else { p.bg })
-                                    .text_color(if dev.muted { p.danger } else { p.text })
-                                    .hover(move |s| s.bg(p.hover))
-                                    .text_size(okami_ui::typeface::text_px(10.5))
-                                    .child(if dev.muted { "Mudo" } else { "Silenciar" }),
-                            )
-                            .child(if dev.is_default {
-                                div()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .bg(p.accent)
-                                    .text_color(p.accent_fg)
-                                    .text_size(okami_ui::typeface::text_px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("✓ PADRÃO")
-                                    .into_any_element()
-                            } else {
-                                div()
-                                    .id(format!("aud-{kind_tag}-{idx}-def"))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let res = if is_source {
-                                            set_default_source(&name_def)
-                                        } else {
-                                            set_default_sink(&name_def)
-                                        };
-                                        match res {
-                                            Ok(()) => {
-                                                this.show_toast("✓ Dispositivo padrão alterado", true, cx);
-                                                this.refresh_tab(ChoTab::Audio, cx);
-                                            }
-                                            Err(e) => this.show_toast(e, false, cx),
-                                        }
-                                    }))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(4.0))
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .bg(p.bg)
-                                    .hover(move |s| s.bg(p.hover).border_color(p.border))
-                                    .text_size(okami_ui::typeface::text_px(10.5))
-                                    .child("Definir padrão")
-                                    .into_any_element()
-                            }),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .id(format!("aud-{kind_tag}-{idx}-dn"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let next = cur_vol.saturating_sub(5);
-                                let res = if is_source {
-                                    set_source_volume(&name_dn, next)
-                                } else {
-                                    set_sink_volume(&name_dn, next)
-                                };
-                                if let Err(e) = res {
-                                    this.show_toast(e, false, cx);
-                                } else {
-                                    let list = if is_source {
-                                        &mut this.audio.sources
-                                    } else {
-                                        &mut this.audio.sinks
-                                    };
-                                    if let Some(d) = list.iter_mut().find(|d| d.name == name_dn) {
-                                        d.volume_pct = next;
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .hover(move |s| s.bg(p.hover).border_color(p.border))
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .child("-5%"),
-                    )
-                    .child({
-                        let mut segs = div()
-                            .flex_1()
-                            .h(px(14.0))
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .bg(p.bar_track)
-                            .flex()
-                            .items_center();
-                        for step in 0..=limit/5 {
-                            let pct = step * 5;
-                            let filled = clamped_pct >= pct;
-                            let n = dev.name.clone();
-                            let drag_name=n.clone();
-                            segs = segs.child(
-                                div()
-                                    .id(format!("aud-{kind_tag}-{idx}-seg-{pct}"))
-                                    .on_mouse_move(cx.listener(move|this,ev:&gpui::MouseMoveEvent,_,cx|{
-                                        if ev.pressed_button!=Some(MouseButton::Left){return;}
-                                        let list=if is_source{&mut this.audio.sources}else{&mut this.audio.sinks};
-                                        if let Some(d)=list.iter_mut().find(|d|d.name==drag_name && d.volume_pct!=pct){
-                                            let res=if is_source{set_source_volume(&drag_name,pct)}else{set_sink_volume(&drag_name,pct)};
-                                            if res.is_ok(){d.volume_pct=pct;cx.notify();}
-                                        }
-                                    }))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        let res = if is_source {
-                                            set_source_volume(&n, pct)
-                                        } else {
-                                            set_sink_volume(&n, pct)
-                                        };
-                                        if let Err(e) = res {
-                                            this.show_toast(e, false, cx);
-                                        } else {
-                                            let list = if is_source {
-                                                &mut this.audio.sources
-                                            } else {
-                                                &mut this.audio.sinks
-                                            };
-                                            if let Some(d) = list.iter_mut().find(|d| d.name == n) {
-                                                d.volume_pct = pct;
-                                            }
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .cursor_pointer()
-                                    .flex_1()
-                                    .h_full()
-                                    .bg(if filled {
-                                        if dev.muted { p.text_muted } else { p.bar_fill }
-                                    } else {
-                                        p.bar_track
-                                    })
-                                    .hover(move |s| {
-                                        s.bg(if filled { p.border } else { p.selected })
-                                    }),
-                            );
-                        }
-                        segs
-                    })
-                    .child(
-                        div()
-                            .w(px(38.0))
-                            .text_size(okami_ui::typeface::text_px(11.5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(if dev.muted { p.text_muted } else { p.text })
-                            .child(format!("{clamped_pct}%")),
-                    )
-                    .child(
-                        div()
-                            .id(format!("aud-{kind_tag}-{idx}-up"))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let next = (cur_vol + 5).min(limit);
-                                let res = if is_source {
-                                    set_source_volume(&name_up, next)
-                                } else {
-                                    set_sink_volume(&name_up, next)
-                                };
-                                if let Err(e) = res {
-                                    this.show_toast(e, false, cx);
-                                } else {
-                                    let list = if is_source {
-                                        &mut this.audio.sources
-                                    } else {
-                                        &mut this.audio.sinks
-                                    };
-                                    if let Some(d) = list.iter_mut().find(|d| d.name == name_up) {
-                                        d.volume_pct = next;
-                                    }
-                                    cx.notify();
-                                }
-                            }))
-                            .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(3.0))
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .hover(move |s| s.bg(p.hover).border_color(p.border))
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .child("+5%"),
-                    )
-                    ,
-            )
-    }
-
-    fn adjust_stream(&mut self,id:u32,pct:u32,cx:&mut Context<Self>){
-        let value=pct.min(if self.boost {200}else{100});
-        if let Some(st)=self.audio.streams.iter_mut().find(|s|s.id==id && s.volume_pct!=value){
-            match set_stream_volume(id,value){
-                Ok(())=>{st.volume_pct=value;cx.notify();}
-                Err(e)=>self.show_toast(e,false,cx)
+            100
+        });
+        if let Some(st) = self.audio.streams.iter().find(|s| s.id == id) {
+            if st.volume_pct == value {
+                self.board.mixer.remove(&id);
+            } else {
+                self.board.mixer.insert(id, (st.app_name.clone(), value));
             }
+            cx.notify();
         }
     }
     fn render_audio_stream_row(
@@ -2729,26 +1777,47 @@ impl ChoView {
     ) -> impl IntoElement {
         let p = self.palette;
         let stream_id = st.id;
-        let limit=if self.boost {200}else{100};
-        let vol = st.volume_pct.min(limit);
+        let limit = if self.board.get("Amplificação") == Some(1) {
+            200
+        } else {
+            100
+        };
+        let vol = self
+            .board
+            .mixer
+            .get(&stream_id)
+            .filter(|(name, _)| name == &st.app_name)
+            .map_or(st.volume_pct, |(_, v)| *v)
+            .min(limit);
 
         let mut sink_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
         for sink in &self.audio.sinks {
-            let active = sink.id == st.sink_id;
+            let current = sink.id == st.sink_id;
+            let active = self
+                .board
+                .routes
+                .get(&stream_id)
+                .map_or(current, |(_, name)| name == &sink.name);
+            let app = st.app_name.clone();
             let sink_name = sink.name.clone();
             let short_desc = truncate_chars(&sink.description, 24);
             sink_pills = sink_pills.child(
                 div()
                     .id(format!("st-{idx}-mv-{}", sink.id))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        match move_stream_to_sink(stream_id, &sink_name) {
-                            Ok(()) => {
-                                this.show_toast("✓ Saída do app alterada", true, cx);
-                                this.refresh_tab(ChoTab::Audio, cx);
-                            }
-                            Err(e) => this.show_toast(e, false, cx),
+                        if current {
+                            this.board.routes.remove(&stream_id);
+                        } else {
+                            this.board
+                                .routes
+                                .insert(stream_id, (app.clone(), sink_name.clone()));
                         }
+                        cx.notify();
                     }))
+                    .tab_index(0)
+                    .min_h(px(40.))
+                    .min_w(px(40.))
+                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
                     .px(px(7.0))
                     .py(px(2.0))
@@ -2757,29 +1826,32 @@ impl ChoView {
                     .bg(if active { p.accent } else { p.bg })
                     .text_color(if active { p.accent_fg } else { p.text_muted })
                     .text_size(okami_ui::typeface::text_px(10.0))
-                    .when(!active, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(p.hover).border_color(p.border))
+                    })
                     .child(short_desc),
             );
         }
 
         div()
             .w_full()
-            .p(px(10.0))
-            .border_1()
+            .py_2()
+            .border_t_1()
             .border_color(p.border_subtle)
-            .bg(p.bg)
             .flex()
             .flex_col()
             .gap(px(7.0))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(8.0))
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(
@@ -2800,6 +1872,7 @@ impl ChoView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap(px(5.0))
                             .child(
@@ -2807,16 +1880,12 @@ impl ChoView {
                                     .id(format!("st-{idx}-dn"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let next = vol.saturating_sub(10);
-                                        match set_stream_volume(stream_id, next) {
-                                            Ok(()) => {
-                                                if let Some(s) = this.audio.streams.iter_mut().find(|s| s.id == stream_id) {
-                                                    s.volume_pct = next;
-                                                }
-                                                cx.notify();
-                                            }
-                                            Err(_) => this.refresh_tab(ChoTab::Audio, cx),
-                                        }
+                                        this.adjust_stream(stream_id, next, cx);
                                     }))
+                                    .tab_index(0)
+                                    .min_h(px(40.))
+                                    .min_w(px(40.))
+                                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .cursor_pointer()
                                     .px(px(6.0))
                                     .py(px(2.0))
@@ -2838,16 +1907,12 @@ impl ChoView {
                                     .id(format!("st-{idx}-up"))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         let next = (vol + 10).min(limit);
-                                        match set_stream_volume(stream_id, next) {
-                                            Ok(()) => {
-                                                if let Some(s) = this.audio.streams.iter_mut().find(|s| s.id == stream_id) {
-                                                    s.volume_pct = next;
-                                                }
-                                                cx.notify();
-                                            }
-                                            Err(_) => this.refresh_tab(ChoTab::Audio, cx),
-                                        }
+                                        this.adjust_stream(stream_id, next, cx);
                                     }))
+                                    .tab_index(0)
+                                    .min_h(px(40.))
+                                    .min_w(px(40.))
+                                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .cursor_pointer()
                                     .px(px(6.0))
                                     .py(px(2.0))
@@ -2863,14 +1928,23 @@ impl ChoView {
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         match toggle_stream_mute(stream_id) {
                                             Ok(()) => {
-                                                if let Some(s) = this.audio.streams.iter_mut().find(|s| s.id == stream_id) {
+                                                if let Some(s) = this
+                                                    .audio
+                                                    .streams
+                                                    .iter_mut()
+                                                    .find(|s| s.id == stream_id)
+                                                {
                                                     s.muted = !s.muted;
                                                 }
                                                 cx.notify();
                                             }
-                                            Err(_) => this.refresh_tab(ChoTab::Audio, cx),
+                                            Err(_) => this.refresh_data(ChoTab::Audio, cx),
                                         }
                                     }))
+                                    .tab_index(0)
+                                    .min_h(px(40.))
+                                    .min_w(px(40.))
+                                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .cursor_pointer()
                                     .px(px(7.0))
                                     .py(px(2.0))
@@ -2883,31 +1957,74 @@ impl ChoView {
                             ),
                     ),
             )
-            .when_some(self.meters.get(&(stream_id,st.sink_id)),|d,m|{
-                let mut signal=div().flex().items_center().h(px(16.)).w_full();
-                for i in 0..40{
-                    signal=signal.child(div().flex_1().h(px(crate::meter::height(self.meter_style,i)))
-                        .when(self.meter_style>1,|d|d.mr(px(2.)))
-                        .bg(if i*100 < m.level as usize*40{p.accent}else{p.bar_track}));
+            .when_some(self.meters.get(&(stream_id, st.sink_id)), |d, m| {
+                let mut signal = div().flex().items_center().h(px(16.)).w_full();
+                for i in 0..40 {
+                    signal = signal.child(
+                        div()
+                            .flex_1()
+                            .h(px(crate::meter::height(
+                                self.board.get("Estilo").unwrap_or(0) as usize,
+                                i,
+                            )))
+                            .when(self.board.get("Estilo").unwrap_or(0) as usize > 1, |d| {
+                                d.mr(px(2.))
+                            })
+                            .bg(if i * 100 < m.level as usize * 40 {
+                                p.accent
+                            } else {
+                                p.bar_track
+                            }),
+                    );
                 }
                 d.child(signal)
             })
             .child({
-                let mut bar=div().flex().w_full().h(px(16.)).rounded_md().overflow_hidden();
-                for n in 0..=limit/5 {
-                    let value=n*5;
-                    bar=bar.child(div().id(format!("stream-{stream_id}-{n}")).flex_1().h_full().cursor_pointer()
-                        .bg(if vol==0||value>vol{p.bar_track}else if st.muted{p.text_muted}else if value>100{p.danger}else{p.bar_fill})
-                        .on_mouse_down(MouseButton::Left,cx.listener(move|this,_,_,cx|this.adjust_stream(stream_id,value,cx)))
-                        .on_mouse_move(cx.listener(move|this,e:&gpui::MouseMoveEvent,_,cx|{
-                            if e.pressed_button==Some(MouseButton::Left){this.adjust_stream(stream_id,value,cx);}
-                        })));
+                let mut bar = div()
+                    .flex()
+                    .flex_wrap()
+                    .w_full()
+                    .h(px(40.))
+                    .rounded_md()
+                    .overflow_hidden();
+                for n in 0..=limit / 5 {
+                    let value = n * 5;
+                    bar = bar.child(
+                        div()
+                            .id(format!("stream-{stream_id}-{n}"))
+                            .flex_1()
+                            .h_full()
+                            .cursor_pointer()
+                            .bg(if vol == 0 || value > vol {
+                                p.bar_track
+                            } else if st.muted {
+                                p.text_muted
+                            } else if value > 100 {
+                                p.danger
+                            } else {
+                                p.bar_fill
+                            })
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.adjust_stream(stream_id, value, cx)
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                move |this, e: &gpui::MouseMoveEvent, _, cx| {
+                                    if e.pressed_button == Some(MouseButton::Left) {
+                                        this.adjust_stream(stream_id, value, cx);
+                                    }
+                                },
+                            )),
+                    );
                 }
                 bar
             })
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap(px(6.0))
                     .child(
@@ -2927,9 +2044,13 @@ impl ChoView {
     ) -> impl IntoElement {
         let p = self.palette;
         let expanded = self.expanded_audio_cards.contains(&card.id);
-        let shown=card.profiles.iter().enumerate().filter(|(_,profile)|expanded||profile.0==card.active_profile);
-        let hidden_count=card.profiles.len();
-        let mut pills=div().flex().flex_col().gap_1();
+        let shown = card
+            .profiles
+            .iter()
+            .enumerate()
+            .filter(|(_, profile)| expanded || profile.0 == card.active_profile);
+        let hidden_count = card.profiles.len();
+        let mut pills = div().flex().flex_col().gap_1();
         for (p_idx, (pkey, pdesc)) in shown {
             let active = *pkey == card.active_profile;
             let cname = card.name.clone();
@@ -2941,11 +2062,15 @@ impl ChoView {
                         match set_card_profile(&cname, &key_clone) {
                             Ok(()) => {
                                 this.show_toast("✓ Perfil da placa atualizado", true, cx);
-                                this.refresh_tab(ChoTab::Audio, cx);
+                                this.refresh_data(ChoTab::Audio, cx);
                             }
                             Err(e) => this.show_toast(e, false, cx),
                         }
                     }))
+                    .tab_index(0)
+                    .min_h(px(40.))
+                    .min_w(px(40.))
+                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
                     .px(px(10.0))
                     .py(px(5.0))
@@ -2955,16 +2080,30 @@ impl ChoView {
                     .bg(if active { p.accent } else { p.bg })
                     .text_color(if active { p.accent_fg } else { p.text })
                     .text_size(okami_ui::typeface::text_px(10.5))
-                    .font_weight(if active { FontWeight::BOLD } else { FontWeight::NORMAL })
-                    .when(!active, |el| el.hover(move |s| s.bg(p.hover).border_color(p.accent)))
+                    .font_weight(if active {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(p.hover).border_color(p.accent))
+                    })
                     .child(pdesc.clone())
-                    .when(expanded,|d|d.child(div().text_size(px(11.)).child(
-                        if pkey=="off"{"Desativa esta placa."}
-                        else if pkey=="pro-audio"{"Disponibiliza canais individuais para produção de áudio."}
-                        else if pkey.contains("input:")&&pkey.contains("output:"){"Duplex · reproduz e grava ao mesmo tempo."}
-                        else if pkey.contains("input:"){"Entrada · captura áudio do microfone ou da linha."}
-                        else if pkey.contains("hdmi"){"Saída digital para monitor ou TV."}
-                        else{"Saída · reproduz áudio neste dispositivo."}))),
+                    .when(expanded, |d| {
+                        d.child(div().text_size(px(11.)).child(if pkey == "off" {
+                            "Desativa esta placa."
+                        } else if pkey == "pro-audio" {
+                            "Disponibiliza canais individuais para produção de áudio."
+                        } else if pkey.contains("input:") && pkey.contains("output:") {
+                            "Duplex · reproduz e grava ao mesmo tempo."
+                        } else if pkey.contains("input:") {
+                            "Entrada · captura áudio do microfone ou da linha."
+                        } else if pkey.contains("hdmi") {
+                            "Saída digital para monitor ou TV."
+                        } else {
+                            "Saída · reproduz áudio neste dispositivo."
+                        }))
+                    }),
             );
         }
 
@@ -2981,6 +2120,10 @@ impl ChoView {
                         }
                         cx.notify();
                     }))
+                    .tab_index(0)
+                    .min_h(px(40.))
+                    .min_w(px(40.))
+                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
                     .px(px(9.0))
                     .py(px(5.0))
@@ -3001,11 +2144,10 @@ impl ChoView {
 
         div()
             .w_full()
-            .p(px(12.0))
-            .rounded(px(p.card_radius))
-            .border_1()
-            .border_color(translucent_border(&p.raw))
-            .bg(translucent_surface(&p.raw))
+            .py_2()
+            .border_t_1()
+            .border_color(p.border_subtle)
+            .bg(p.surface)
             .flex()
             .flex_col()
             .gap(px(8.0))
@@ -3025,11 +2167,7 @@ impl ChoView {
             .child(pills)
     }
 
-    // =========================================================================
-    // TAB 3: TELA
-    // =========================================================================
-
-    fn render_display_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn monitor_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
 
         if !self.monitors_loaded {
@@ -3041,19 +2179,6 @@ impl ChoView {
 
         let mut root = div().flex().flex_col().gap(px(14.0));
 
-        let mut icons=div().flex().flex_wrap().gap_2();
-        for key in AppId::ALL.into_iter().map(|app|app.key()).chain(["folder","file","ext.pdf","ext.rs","ext.png","notification"]){
-            let glyph=okami_ui::icons::glyph(key,"·");
-            icons=icons.child(div().id(format!("glyph-{key}")).cursor_pointer().rounded_md().bg(p.surface).px_2().py_1()
-                .child(format!("{glyph}  {key}"))
-                .on_click(cx.listener(move|this,ev:&gpui::ClickEvent,_,cx|{
-                    let symbol=if ev.modifiers().shift{cx.read_from_clipboard().and_then(|v|v.text()).unwrap_or_default()}else{
-                        match okami_ui::icons::glyph(key,"").as_str(){""=>"◆","◆"=>"○","○"=>"✦",_=>""}.to_string()
-                    };
-                    match okami_ui::icons::set(key,symbol.trim()){Ok(())=>cx.notify(),Err(e)=>this.show_toast(e,false,cx)}
-                })));
-        }
-        root=root.child("Ícones · clique para alternar, Shift + clique para colar um símbolo. Reabra os apps.").child(icons);
         // 10-Second Auto-Revert Safety Banner!
         if let Some(pending) = &self.pending_revert {
             root = root.child(
@@ -3063,7 +2188,7 @@ impl ChoView {
                     .bg(p.danger_bg)
                     .border_1()
                     .border_color(p.warn)
-                    .flex()
+                    .flex().flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.0))
@@ -3094,7 +2219,7 @@ impl ChoView {
                     )
                     .child(
                         div()
-                            .flex()
+                            .flex().flex_wrap()
                             .items_center()
                             .gap(px(6.0))
                             .child(
@@ -3103,7 +2228,7 @@ impl ChoView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.revert_display_now(cx);
                                     }))
-                                    .cursor_pointer()
+                                    .tab_index(0).min_h(px(40.)).min_w(px(40.)).focus_visible(move |s|s.bg(p.selected).text_color(p.accent)).cursor_pointer()
                                     .px(px(10.0))
                                     .py(px(6.0))
                                     .border_1()
@@ -3119,7 +2244,7 @@ impl ChoView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.confirm_display_change(cx);
                                     }))
-                                    .cursor_pointer()
+                                    .tab_index(0).min_h(px(40.)).min_w(px(40.)).focus_visible(move |s|s.bg(p.selected).text_color(p.accent)).cursor_pointer()
                                     .px(px(10.0))
                                     .py(px(6.0))
                                     .bg(p.accent)
@@ -3136,16 +2261,12 @@ impl ChoView {
         root = root.child(
             div()
                 .w_full()
-                .p(px(12.0))
-                .bg(p.surface)
-                .border_1()
-                .border_color(p.border_subtle)
-                .flex()
+                .py_2().border_t_1().border_color(p.border_subtle).flex()
                 .flex_col()
                 .gap(px(8.0))
                 .child(
                     div()
-                        .flex()
+                        .flex().flex_wrap()
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
@@ -3164,7 +2285,7 @@ impl ChoView {
                 )
                 .child(
                     div()
-                        .flex()
+                        .flex().flex_wrap()
                         .flex_wrap()
                         .items_center()
                         .gap(px(6.0))
@@ -3210,7 +2331,7 @@ impl ChoView {
                                         this.cancel_guard(); this.pending_revert = None;
                                         this.revert_gen = this.revert_gen.wrapping_add(1);
                                         this.show_toast(m, true, cx);
-                                        this.refresh_tab(ChoTab::Display, cx);
+                                        this.refresh_data(ChoTab::Display, cx);
                                     }
                                     Err(e) => this.show_toast(e, false, cx),
                                 }),
@@ -3220,7 +2341,7 @@ impl ChoView {
                             "disp-tool-reload",
                             "󰑐 Restaurar hyprland.lua",
                             cx.listener(|this, _, _, cx| {
-                                let _ = Command::new("hyprctl").arg("reload").output();
+                                let _ = okami_core::wm::default_backend().reload_config();
                                 this.cancel_guard(); this.pending_revert = None;
                                 this.revert_gen = this.revert_gen.wrapping_add(1);
                                 this.show_toast(
@@ -3228,7 +2349,7 @@ impl ChoView {
                                     true,
                                     cx,
                                 );
-                                this.refresh_tab(ChoTab::Display, cx);
+                                this.refresh_data(ChoTab::Display, cx);
                             }),
                         )),
                 ),
@@ -3238,44 +2359,102 @@ impl ChoView {
             root = root.child(self.render_monitor_card(mon, cx));
         }
 
-        root.child(div().flex().flex_wrap().gap_3()
-            .child(self.tool_btn("screen-off","Apagar tela",cx.listener(|this,_,_,cx|{
-                let script=r#"hl.config({misc={mouse_move_enables_dpms=true,key_press_enables_dpms=true}}); hl.dispatch(hl.dsp.dpms({action="off"}))"#;
-                if !Command::new("hyprctl").args(["eval",script]).status().is_ok_and(|s|s.success()){this.show_toast("Não foi possível apagar a tela",false,cx);}
-            })))
-            .child(self.tool_btn("lock","Bloquear",cx.listener(|this,_,_,cx|{
-                if let Err(e)=Command::new("hyprlock").spawn(){this.show_toast(e.to_string(),false,cx);}
-            })))
-            .child(self.tool_btn("power","Suspender, sair ou desligar…",cx.listener(|this,_,_,cx|{
-                if let Err(e)=Command::new("mado").arg("--power").spawn(){this.show_toast(e.to_string(),false,cx);}
-            })))
-            .child(self.tool_btn("greeter","Trocar usuário",cx.listener(|this,_,_,cx|{
-                if Command::new("dm-tool").arg("switch-to-greeter").spawn().is_err(){
-                    this.show_toast("Troca direta indisponível. Salve seu trabalho e escolha Sair para mudar de conta.",false,cx);
-                }
-            }))))
+        root
     }
-
+    fn symbols(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let mut icons = div().flex().flex_wrap().gap_2();
+        for key in AppId::ALL.into_iter().map(|app| app.key()).chain([
+            "folder",
+            "file",
+            "ext.pdf",
+            "ext.rs",
+            "ext.png",
+            "notification",
+        ]) {
+            let glyph = okami_ui::icons::glyph(key, "·");
+            icons = icons.child(
+                div()
+                    .id(format!("glyph-{key}"))
+                    .tab_index(0)
+                    .min_h(px(40.))
+                    .min_w(px(40.))
+                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
+                    .cursor_pointer()
+                    .rounded_md()
+                    .bg(p.surface)
+                    .px_2()
+                    .py_1()
+                    .child(format!("{glyph}  {key}"))
+                    .on_click(cx.listener(move |this, ev: &gpui::ClickEvent, _, cx| {
+                        let symbol = if ev.modifiers().shift {
+                            cx.read_from_clipboard()
+                                .and_then(|v| v.text())
+                                .unwrap_or_default()
+                        } else {
+                            match okami_ui::icons::glyph(key, "").as_str() {
+                                "" => "◆",
+                                "◆" => "○",
+                                "○" => "✦",
+                                _ => "",
+                            }
+                            .to_string()
+                        };
+                        match okami_ui::icons::set(key, symbol.trim()) {
+                            Ok(()) => cx.notify(),
+                            Err(e) => this.show_toast(e, false, cx),
+                        }
+                    })),
+            );
+        }
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child("Clique para alternar ou Shift + clique para colar um símbolo.")
+            .child(icons)
+    }
     fn render_monitor_card(&self, mon: &MonitorInfo, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
 
-        let menu=|key:&str,label:&str,cx:&mut Context<Self>|{
-            let id=format!("{}-{key}",mon.name);
-            let active=self.display_menu==id;
-            div().id(id.clone()).cursor_pointer().text_color(p.accent).child(format!("{}  {}",label,if active{"▴"}else{"▾"}))
-            .on_click(cx.listener(move|this,_,_,cx|{this.display_menu=if active{String::new()}else{id.clone()};cx.notify();}))
-        };
-        let mut modes_wrap = div().flex().flex_wrap().gap(px(6.0));
+        let mut modes_wrap = div().flex().flex_col().gap_1();
+        let mut resolutions: Vec<((u32, u32), gpui::Div)> = Vec::new();
         for (m_idx, mode) in mon.available_modes.iter().enumerate() {
             let clean = mode.trim_end_matches("Hz");
-            let Some((w,h))=clean.split('@').next().and_then(|m|m.split_once('x')).and_then(|(w,h)|Some((w.parse::<u32>().ok()?,h.parse::<u32>().ok()?))) else{continue};
-            if w as f32/mon.scale<640. || h as f32/mon.scale<420. {continue}
-            let different=w as u64*mon.height as u64!=h as u64*mon.width as u64;
+            let Some((w, h)) = clean
+                .split('@')
+                .next()
+                .and_then(|m| m.split_once('x'))
+                .and_then(|(w, h)| Some((w.parse::<u32>().ok()?, h.parse::<u32>().ok()?)))
+            else {
+                continue;
+            };
+            if w as f32 / mon.scale < 640. || h as f32 / mon.scale < 420. {
+                continue;
+            }
+            let different = w as u64 * mon.height as u64 != h as u64 * mon.width as u64;
             let is_cur = mode_matches(clean, mon.width, mon.height, mon.refresh);
             let mon_c = mon.clone();
             let mode_c = clean.to_string();
 
-            modes_wrap = modes_wrap.child(
+            let idx = resolutions
+                .iter()
+                .position(|r| r.0 == (w, h))
+                .unwrap_or_else(|| {
+                    resolutions.push((
+                        (w, h),
+                        div().flex().flex_wrap().gap_2().items_center().child(
+                            div()
+                                .w(px(140.))
+                                .text_size(px(13.))
+                                .text_color(if different { p.warn } else { p.text })
+                                .child(format!("{w} × {h}{}", if different { " *" } else { "" })),
+                        ),
+                    ));
+                    resolutions.len() - 1
+                });
+            let row = &mut resolutions[idx].1;
+            *row = std::mem::replace(row, div()).child(
                 div()
                     .id(format!("mon-{}-mode-{m_idx}", mon.name))
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3287,6 +2466,10 @@ impl ChoView {
                             cx,
                         );
                     }))
+                    .tab_index(0)
+                    .min_h(px(40.))
+                    .min_w(px(40.))
+                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
                     .px(px(9.0))
                     .py(px(5.0))
@@ -3295,16 +2478,35 @@ impl ChoView {
                     .bg(if is_cur { p.accent } else { p.bg })
                     .text_color(if is_cur { p.accent_fg } else { p.text })
                     .text_size(okami_ui::typeface::text_px(11.0))
-                    .font_weight(if is_cur { FontWeight::BOLD } else { FontWeight::NORMAL })
-                    .when(!is_cur, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
-                    .child(if different{format!("{mode} · proporção diferente")}else{mode.clone()}),
+                    .font_weight(if is_cur {
+                        FontWeight::BOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .when(!is_cur, |el| {
+                        el.hover(move |s| s.bg(p.hover).border_color(p.border))
+                    })
+                    .child(format!(
+                        "{} Hz",
+                        clean.split_once('@').map_or(clean, |(_, hz)| hz)
+                    )),
             );
         }
-
+        for (_, row) in resolutions {
+            modes_wrap = modes_wrap.child(row);
+        }
+        modes_wrap = modes_wrap.child(
+            div()
+                .text_color(p.text_muted)
+                .text_size(px(12.))
+                .child("* Proporção diferente da atual"),
+        );
         // Scale pills
         let mut scale_row = div().flex().flex_wrap().gap(px(6.0));
         for sc in [1.0f32, 1.25, 1.5, 2.0] {
-            if mon.width as f32/sc<640. || mon.height as f32/sc<420. {continue}
+            if mon.width as f32 / sc < 640. || mon.height as f32 / sc < 420. {
+                continue;
+            }
             let active = (mon.scale - sc).abs() < 0.03;
             let mon_c = mon.clone();
             scale_row = scale_row.child(
@@ -3320,6 +2522,10 @@ impl ChoView {
                             cx,
                         );
                     }))
+                    .tab_index(0)
+                    .min_h(px(40.))
+                    .min_w(px(40.))
+                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
                     .px(px(10.0))
                     .py(px(5.0))
@@ -3328,7 +2534,9 @@ impl ChoView {
                     .bg(if active { p.accent } else { p.bg })
                     .text_color(if active { p.accent_fg } else { p.text })
                     .text_size(okami_ui::typeface::text_px(11.0))
-                    .when(!active, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(p.hover).border_color(p.border))
+                    })
                     .child(format!("{sc:.2}×")),
             );
         }
@@ -3345,6 +2553,10 @@ impl ChoView {
                         let cur_mode = mon_c.current_mode_str();
                         this.apply_display_change_safely(&mon_c, &cur_mode, mon_c.scale, tr, cx);
                     }))
+                    .tab_index(0)
+                    .min_h(px(40.))
+                    .min_w(px(40.))
+                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
                     .px(px(10.0))
                     .py(px(5.0))
@@ -3353,7 +2565,9 @@ impl ChoView {
                     .bg(if active { p.accent } else { p.bg })
                     .text_color(if active { p.accent_fg } else { p.text })
                     .text_size(okami_ui::typeface::text_px(11.0))
-                    .when(!active, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(p.hover).border_color(p.border))
+                    })
                     .child(lbl),
             );
         }
@@ -3380,7 +2594,11 @@ impl ChoView {
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .child(div().text_size(okami_ui::typeface::text_px(15.0)).child("󰍹"))
+                            .child(
+                                div()
+                                    .text_size(okami_ui::typeface::text_px(15.0))
+                                    .child("󰍹"),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -3411,766 +2629,16 @@ impl ChoView {
                             .child(self.badge_muted(format!("{:.2}×", mon.scale))),
                     ),
             )
-            .child(
-                div()
-                    .p(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(okami_ui::typeface::text_px(10.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.text_muted)
-                                    .child(menu("mode","RESOLUÇÃO & TAXA DE ATUALIZAÇÃO",cx)),
-                            )
-                            .when(self.display_menu==format!("{}-mode",mon.name),|d|d.child(modes_wrap)),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(24.0))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(okami_ui::typeface::text_px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.text_muted)
-                                            .child(menu("scale","ESCALA",cx)),
-                                    )
-                                    .when(self.display_menu==format!("{}-scale",mon.name),|d|d.child(scale_row)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .text_size(okami_ui::typeface::text_px(10.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(p.text_muted)
-                                            .child(menu("rot","ROTAÇÃO",cx)),
-                                    )
-                                    .when(self.display_menu==format!("{}-rot",mon.name),|d|d.child(rot_row)),
-                            ),
-                    ),
-            )
+            .gap_2()
+            .child("Resolução e frequência")
+            .child(modes_wrap)
+            .child("Escala")
+            .child(scale_row)
+            .child("Orientação")
+            .child(rot_row)
     }
-
-    // =========================================================================
-    // TAB 4: VISUAL & WALLPAPERS (substitui hyprset!)
-    // =========================================================================
-
-    fn render_visual_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn services_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-
-        // 1. Hyprland Layout + Auto-saved Controls (bug de não salvar corrigido!)
-        let mut layout_row = div().flex().gap(px(6.0));
-        for (key, lbl) in [
-            ("dwindle", "Dwindle (Padrão)"),
-            ("master", "Master"),
-            ("scrolling", "Scrolling"),
-        ] {
-            let active = self.visual.layout == key;
-            layout_row = layout_row.child(
-                div()
-                    .id(format!("vis-layout-{key}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.visual.layout = key.to_string();
-                        this.persist_visual(cx);
-                    }))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(p.radius))
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent_fg } else { p.text })
-                    .text_size(okami_ui::typeface::text_px(11.0))
-                    .when(!active, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
-                    .child(lbl),
-            );
-        }
-
-        let geom_row = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(8.0))
-            .child(self.stepper_card(
-                "vis-gaps-in",
-                "Gaps internos",
-                format!("{} px", self.visual.gaps_in),
-                cx.listener(|this, _, _, cx| {
-                    this.visual.gaps_in = this.visual.gaps_in.saturating_sub(2);
-                    this.persist_visual(cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.visual.gaps_in = (this.visual.gaps_in + 2).min(24);
-                    this.persist_visual(cx);
-                }),
-            ))
-            .child(self.stepper_card(
-                "vis-gaps-out",
-                "Gaps externos",
-                format!("{} px", self.visual.gaps_out),
-                cx.listener(|this, _, _, cx| {
-                    this.visual.gaps_out = this.visual.gaps_out.saturating_sub(2);
-                    this.persist_visual(cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.visual.gaps_out = (this.visual.gaps_out + 2).min(32);
-                    this.persist_visual(cx);
-                }),
-            ))
-            .child(self.stepper_card(
-                "vis-border",
-                "Borda",
-                format!("{} px", self.visual.border_size),
-                cx.listener(|this, _, _, cx| {
-                    this.visual.border_size = this.visual.border_size.saturating_sub(1);
-                    this.persist_visual(cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.visual.border_size = (this.visual.border_size + 1).min(5);
-                    this.persist_visual(cx);
-                }),
-            ))
-            .child(self.stepper_card(
-                "vis-round",
-                "Cantos",
-                format!("{} px", self.visual.rounding),
-                cx.listener(|this, _, _, cx| {
-                    this.visual.rounding = this.visual.rounding.saturating_sub(2);
-                    this.persist_visual(cx);
-                }),
-                cx.listener(|this, _, _, cx| {
-                    this.visual.rounding = (this.visual.rounding + 2).min(16);
-                    this.persist_visual(cx);
-                }),
-            ));
-
-        let effects_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(self.toggle_pill(
-                        "vis-anim",
-                        "Animações",
-                        self.visual.animations,
-                        cx.listener(|this, _, _, cx| {
-                            this.visual.animations = !this.visual.animations;
-                            this.persist_visual(cx);
-                        }),
-                    ))
-                    .child(self.toggle_pill(
-                        "vis-blur",
-                        "Blur",
-                        self.visual.blur,
-                        cx.listener(|this, _, _, cx| {
-                            this.visual.blur = !this.visual.blur;
-                            this.persist_visual(cx);
-                        }),
-                    ))
-                    .child(self.toggle_pill(
-                        "vis-shadow",
-                        "Sombra",
-                        self.visual.shadow,
-                        cx.listener(|this, _, _, cx| {
-                            this.visual.shadow = !this.visual.shadow;
-                            this.persist_visual(cx);
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(6.0))
-                    .child(self.tool_btn(
-                        "vis-reset-okami",
-                        "󰑐 Padrão Okami",
-                        cx.listener(|this, _, _, cx| {
-                            let cur_wp = this.visual.wallpaper.clone();
-                            this.visual = VisualSettings::default();
-                            if !cur_wp.is_empty() {
-                                this.visual.wallpaper = cur_wp;
-                            }
-                            this.persist_visual(cx);
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .id("vis-save-apply")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.persist_visual(cx);
-                            }))
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(6.0))
-                            .rounded(px(p.radius))
-                            .bg(p.accent)
-                            .text_color(p.accent_fg)
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(if self.visual_dirty {
-                                "✓ Reaplicar *"
-                            } else {
-                                "✓ Salvo automaticamente"
-                            }),
-                    ),
-            );
-
-        let hypr_box = div()
-            .w_full()
-            .p(px(14.0))
-            .rounded(px(p.card_radius))
-            .border_1()
-            .border_color(p.border_subtle)
-            .bg(p.surface)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child("HYPRLAND · LAYOUT & GEOMETRIA"),
-                    )
-                    .child(layout_row),
-            )
-            .child(geom_row)
-            .child(effects_row);
-
-        // 2. Wallpaper Gallery (GPU thumbnails via img())
-        let pages = self.wallpapers.len().div_ceil(12).max(1);
-        let page = self.wall_page.min(pages-1);
-        let mut wall_grid = div().flex().flex_wrap().gap(px(10.0));
-        if !self.visual_loaded {
-            wall_grid = wall_grid.child(
-                div()
-                    .text_size(okami_ui::typeface::text_px(12.0))
-                    .text_color(p.text_muted)
-                    .child("Escaneando wallpapers..."),
-            );
-        } else if self.wallpapers.is_empty() {
-            wall_grid = wall_grid.child(
-                div()
-                    .text_size(okami_ui::typeface::text_px(12.0))
-                    .text_color(p.text_muted)
-                    .child("Nenhum wallpaper encontrado em ~/.config/hypr ou ~/Pictures."),
-            );
-        } else {
-            for (idx, wp_path) in self.wallpapers.iter().enumerate().skip(page*12).take(12) {
-                let p_str = wp_path.to_string_lossy().to_string();
-                let active = self.playing.as_ref().map_or(p_str == self.visual.wallpaper,|p|p==wp_path);
-                let fname = wp_path
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                let click_path = wp_path.clone();
-
-                wall_grid = wall_grid.child(
-                    div()
-                        .id(format!("wp-card-{idx}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let target = click_path.clone();
-                            let mut vis_snap = this.visual.clone();
-                            vis_snap.wallpaper = target.to_string_lossy().into_owned();
-                            this.busy_label = Some("Aplicando wallpaper...".into());
-                            cx.notify();
-                            cx.spawn(async move |this, cx| {
-                                let t2 = target.clone();
-                                let res = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        let msg = apply_wallpaper(&t2)?;
-                                        if !crate::helpers::animated(&t2){vis_snap.save_and_apply()?;}
-                                        Ok::<String, String>(msg)
-                                    })
-                                    .await;
-                                let _ = this.update(cx, |view, cx| {
-                                    view.busy_label = None;
-                                    match res {
-                                        Ok(m) => {
-                                            if crate::helpers::animated(&target){view.playing=Some(target);}else{
-                                                view.playing=None;
-                                                view.visual.wallpaper=target.to_string_lossy().into_owned();
-                                            }
-                                            view.visual_dirty = false;
-                                            view.show_toast(m, true, cx);
-                                        }
-                                        Err(e) => view.show_toast(e, false, cx),
-                                    }
-                                });
-                            })
-                            .detach();
-                        }))
-                        .cursor_pointer()
-                        .w(px(236.0))
-                        .border_1()
-                        .border_color(if active { p.border } else { p.border_subtle })
-                        .bg(p.bg)
-                        .hover(move |s| s.border_color(p.border))
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .w_full()
-                                .h(px(118.0))
-                                .bg(p.surface)
-                                .overflow_hidden()
-                                .when_else(crate::helpers::animated(wp_path),
-                                    |d|d.flex().items_center().justify_center().text_color(p.accent).child("▶   Loop silencioso"),
-                                    |d|d.child(img(wp_path.clone()).w_full().h_full().object_fit(ObjectFit::Cover))),
-                        )
-                        .child(
-                            div()
-                                .px(px(8.0))
-                                .py(px(6.0))
-                                .bg(if active { p.accent } else { p.bg })
-                                .text_color(if active { p.accent_fg } else { p.text })
-                                .border_t_1()
-                                .border_color(if active { p.accent } else { p.border_subtle })
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.0))
-                                .child(
-                                    div()
-                                        .text_size(okami_ui::typeface::text_px(10.5))
-                                        .font_weight(if active {
-                                            FontWeight::BOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .child(truncate_chars(&fname, 24)),
-                                )
-                                .when(active, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(okami_ui::typeface::text_px(9.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child("ATIVO"),
-                                    )
-                                }),
-                        ),
-                );
-            }
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(hypr_box)
-            .when(self.playing.is_some(),|d|d.child(self.tool_btn("stop-loop","Encerrar animação e mostrar fundo estático",cx.listener(|this,_,_,cx|{
-                match crate::helpers::stop_wall(){Ok(())=>{this.playing=None;this.show_toast("Fundo estático",true,cx)},Err(e)=>this.show_toast(e,false,cx)}
-            }))))
-            .child({
-                let mut row=div().flex().flex_wrap().items_center().gap(px(9.)).child("Cor sólida");
-                for (i,color) in [0x090708,0xff1838,0x253b35,0x263a61,0xf4eee1,0x808080].into_iter().enumerate(){
-                    row=row.child(div().id(("solid",i)).cursor_pointer().rounded_full().h(px(30.)).w(px(if i==5{110.}else{30.})).flex().items_center().justify_center().bg(rgb(if i==5{0xffffff}else{color})).text_color(rgb(0x333333)).text_size(px(12.)).child(if i==5{"#RRGGBB"}else{""})
-                        .on_click(cx.listener(move|_this,_,_,cx|{
-                            let hex=if i==5{cx.read_from_clipboard().and_then(|c|c.text()).unwrap_or_default()}else{format!("{color:06x}")};
-                            cx.spawn(async move|this,cx|{
-                                let r=cx.background_executor().spawn(async move{
-                                    let path=crate::display_visual::solid_wallpaper(&hex)?;
-                                    apply_wallpaper(&path)?;
-                                    Ok::<_,String>(path)
-                                }).await;
-                                let _=this.update(cx,|view,cx|match r{
-                                    Ok(path)=>{view.playing=None;view.visual.wallpaper=path.display().to_string();view.persist_visual(cx)},
-                                    Err(e)=>view.show_toast(e,false,cx)
-                                });
-                            }).detach();
-                        })));
-                }
-                row
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(self.section_heading("GALERIA DE WALLPAPERS", self.wallpapers.len()))
-                    .child(self.tool_btn(
-                        "vis-open-wall-dir",
-                        "󰉋 Abrir pasta no Tana",
-                        cx.listener(|this, _, _, cx| {
-                            let dir = primary_wallpaper_dir();
-                            let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-                            let tana = format!("{home}/.local/bin/tana");
-                            let _ = Command::new(&tana)
-                                .arg(&dir)
-                                .stdin(Stdio::null())
-                                .stdout(Stdio::null())
-                                .stderr(Stdio::null())
-                                .spawn();
-                            this.show_toast(
-                                format!("Abrindo {}", dir.to_string_lossy()),
-                                true,
-                                cx,
-                            );
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .text_size(okami_ui::typeface::text_px(10.0))
-                    .text_color(p.text_muted)
-                    .child("Pastas lidas: ~/.config/hypr · ~/Pictures/00 - Papéis de parede · ~/Pictures/01 - WallpaperBrowser"),
-            )
-            .when(pages>1,|d|d.child(div().flex().items_center().gap_3()
-                .when(page>0,|r|r.child(self.tool_btn("wall-prev","Anterior",cx.listener(move|this,_,_,cx|{this.wall_page=page-1;cx.notify();}))))
-                .child(format!("Página {} de {}",page+1,pages))
-                .when(page+1<pages,|r|r.child(self.tool_btn("wall-next","Próxima",cx.listener(move|this,_,_,cx|{this.wall_page=page+1;cx.notify();}))))))
-            .child(wall_grid)
-    }
-
-    // =========================================================================
-    // TAB 5: APPS PADRÃO (XDG MIME)
-    // =========================================================================
-
-    fn render_apps_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-
-        if !self.apps_loaded {
-            return div()
-                .text_size(okami_ui::typeface::text_px(12.0))
-                .text_color(p.text_muted)
-                .child("Lendo associações padrão XDG MIME...");
-        }
-
-        let mut list = div().flex().flex_col().gap(px(8.0));
-        for (r_idx, row) in self.mime_rows.iter().enumerate() {
-            let mut pills = div().flex().flex_wrap().gap(px(6.0));
-            for (c_idx, (desk_id, human)) in row.candidates.iter().enumerate() {
-                let is_cur = *desk_id == row.current_desktop;
-                let id_c = desk_id.clone();
-                let mimes = row.all_mimes;
-                let human_c = human.clone();
-
-                pills = pills.child(
-                    div()
-                        .id(format!("mime-{r_idx}-{c_idx}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            match set_default_for_mimes(&id_c, mimes) {
-                                Ok(_) => {
-                                    this.show_toast(
-                                        format!("✓ Padrão atualizado para {human_c}"),
-                                        true,
-                                        cx,
-                                    );
-                                    this.open_mime=None; this.refresh_tab(ChoTab::Apps, cx);
-                                }
-                                Err(e) => this.show_toast(e, false, cx),
-                            }
-                        }))
-                        .cursor_pointer()
-                        .px(px(11.0))
-                        .py(px(5.0))
-                        .rounded(px(99.0))
-                        .border_1()
-                        .border_color(if is_cur { p.accent } else { p.border_subtle })
-                        .bg(if is_cur { p.accent } else { p.bg })
-                        .text_color(if is_cur { p.accent_fg } else { p.text })
-                        .text_size(okami_ui::typeface::text_px(11.0))
-                        .font_weight(if is_cur {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::NORMAL
-                        })
-                        .when(!is_cur, |el| el.hover(move |s| s.bg(p.hover).border_color(p.accent)))
-                        .child(if is_cur {
-                            format!("✓ {human}")
-                        } else {
-                            human.clone()
-                        }),
-                );
-            }
-
-            list = list.child(
-                div()
-                    .w_full()
-                    .p(px(12.0))
-                    .rounded(px(p.card_radius))
-                    .border_1()
-                    .border_color(translucent_border(&p.raw))
-                    .bg(translucent_surface(&p.raw))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(div().text_size(okami_ui::typeface::text_px(14.0)).child(row.icon))
-                                    .child(
-                                        div()
-                                            .text_size(okami_ui::typeface::text_px(12.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(row.label),
-                                    )
-                                    .child(self.badge_muted(row.primary_mime.to_string())),
-                            )
-                            .child(
-                                div()
-                                    .text_size(okami_ui::typeface::text_px(11.0))
-                                    .text_color(p.text_muted)
-                                    .id(("mime-open",r_idx)).cursor_pointer()
-                                    .on_click(cx.listener(move |this,_,_,cx|{this.open_mime=if this.open_mime==Some(r_idx){None}else{Some(r_idx)};cx.notify();}))
-                                    .child(format!("{}  ▾", row.current_label)),
-                            ),
-                    )
-                    .when(self.open_mime==Some(r_idx),|d|d.child(pills)),
-            );
-        }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.0))
-            .child(
-                div()
-                    .px(px(12.0))
-                    .py(px(9.0))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .text_size(okami_ui::typeface::text_px(11.0))
-                    .text_color(p.text_muted)
-                    .child("Abra a lista ao lado de cada categoria para escolher o aplicativo padrão."),
-            )
-            .child(list)
-    }
-
-    // =========================================================================
-    // TAB 6: SISTEMA (Serviços da Sessão + Mouse & Teclado Hyprland)
-    // =========================================================================
-
-    fn render_system_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette;
-
-        // 1. Mouse & Teclado (Hyprland input overrides)
-        let sens_val = (self.input_cfg.sensitivity_tenths as f32) / 10.0;
-        let sens_lbl = if self.input_cfg.sensitivity_tenths > 0 {
-            format!("+{sens_val:.1}")
-        } else {
-            format!("{sens_val:.1}")
-        };
-
-        let mut accel_row = div().flex().gap(px(6.0));
-        for (k, lbl) in [("adaptive", "Adaptativa"), ("flat", "Flat (Jogos)")] {
-            let active = self.input_cfg.accel_profile == k;
-            accel_row = accel_row.child(
-                div()
-                    .id(format!("sys-accel-{k}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.input_cfg.accel_profile = k.to_string();
-                        this.persist_input(cx);
-                    }))
-                    .cursor_pointer()
-                    .px(px(9.0))
-                    .py(px(4.0))
-                    .rounded(px(p.radius))
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent_fg } else { p.text })
-                    .text_size(okami_ui::typeface::text_px(11.0))
-                    .when(!active, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
-                    .child(lbl),
-            );
-        }
-
-        let mut kb_row = div().flex().gap(px(6.0));
-        for (k, lbl) in [("br-abnt","ABNT"),("br", "ABNT2"), ("us", "US")] {
-            let active = self.input_cfg.kb_layout == k;
-            kb_row = kb_row.child(
-                div()
-                    .id(format!("sys-kb-{k}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.input_cfg.kb_layout = k.to_string();
-                        this.persist_input(cx);
-                    }))
-                    .cursor_pointer()
-                    .px(px(9.0))
-                    .py(px(4.0))
-                    .rounded(px(p.radius))
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent_fg } else { p.text })
-                    .text_size(okami_ui::typeface::text_px(11.0))
-                    .when(!active, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
-                    .child(lbl),
-            );
-        }
-
-        let input_box = div()
-            .w_full()
-            .p(px(14.0))
-            .rounded(px(p.card_radius))
-            .bg(p.surface)
-            .border_1()
-            .border_color(p.border_subtle)
-            .flex()
-            .flex_col()
-            .gap(px(10.0))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(okami_ui::typeface::text_px(11.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child("MOUSE"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(accel_row)
-                            ,
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(8.0))
-                    .child(self.stepper_card(
-                        "sys-sens",
-                        "Sensibilidade mouse",
-                        sens_lbl,
-                        cx.listener(|this, _, _, cx| {
-                            this.input_cfg.sensitivity_tenths =
-                                (this.input_cfg.sensitivity_tenths - 1).max(-10);
-                            this.persist_input(cx);
-                        }),
-                        cx.listener(|this, _, _, cx| {
-                            this.input_cfg.sensitivity_tenths =
-                                (this.input_cfg.sensitivity_tenths + 1).min(10);
-                            this.persist_input(cx);
-                        }),
-                    ))
-            )
-            .child(div().flex().items_center().justify_between().child("TECLADO").child(kb_row))
-            .child(div().flex().flex_wrap().gap(px(8.))
-                    .child(self.stepper_card(
-                        "sys-delay",
-                        "Atraso repetição",
-                        format!("{} ms", self.input_cfg.repeat_delay),
-                        cx.listener(|this, _, _, cx| {
-                            this.input_cfg.repeat_delay =
-                                this.input_cfg.repeat_delay.saturating_sub(50).max(200);
-                            this.persist_input(cx);
-                        }),
-                        cx.listener(|this, _, _, cx| {
-                            this.input_cfg.repeat_delay =
-                                (this.input_cfg.repeat_delay + 50).min(600);
-                            this.persist_input(cx);
-                        }),
-                    ))
-                    .child(self.stepper_card(
-                        "sys-rate",
-                        "Taxa repetição",
-                        format!("{} /s", self.input_cfg.repeat_rate),
-                        cx.listener(|this, _, _, cx| {
-                            this.input_cfg.repeat_rate =
-                                this.input_cfg.repeat_rate.saturating_sub(5).max(15);
-                            this.persist_input(cx);
-                        }),
-                        cx.listener(|this, _, _, cx| {
-                            this.input_cfg.repeat_rate =
-                                (this.input_cfg.repeat_rate + 5).min(60);
-                            this.persist_input(cx);
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.0))
-                    .child(self.toggle_pill(
-                        "sys-follow-mouse",
-                        "Foco segue o cursor do mouse",
-                        self.input_cfg.follow_mouse,
-                        cx.listener(|this, _, _, cx| {
-                            this.input_cfg.follow_mouse = !this.input_cfg.follow_mouse;
-                            this.persist_input(cx);
-                        }),
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(self.tool_btn(
-                                "sys-input-reset",
-                                "󰑐 Padrão",
-                                cx.listener(|this, _, _, cx| {
-                                    this.input_cfg = InputSettings::default();
-                                    this.persist_input(cx);
-                                }),
-                            ))
-                            .child(
-                                div()
-                                    .id("sys-input-save")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.persist_input(cx);
-                                    }))
-                                    .cursor_pointer()
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .rounded(px(p.radius))
-                                    .bg(p.accent)
-                                    .text_color(p.accent_fg)
-                                    .text_size(okami_ui::typeface::text_px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child(if self.input_dirty {
-                                        "✓ Reaplicar *"
-                                    } else {
-                                        "✓ Salvo automaticamente"
-                                    }),
-                            ),
-                    ),
-            );
-
-        // 2. Session Services
         let mut svc_col = div().flex().flex_col().gap(px(6.0));
         if !self.services_loaded {
             svc_col = svc_col.child(
@@ -4198,6 +2666,8 @@ impl ChoView {
                         .child(
                             div()
                                 .flex()
+                                .flex_1()
+                                .min_w_0()
                                 .flex_col()
                                 .gap(px(2.0))
                                 .child(
@@ -4216,12 +2686,24 @@ impl ChoView {
                                                 .px(px(6.0))
                                                 .py(px(1.0))
                                                 .border_1()
-                                                .border_color(if svc.running { p.ok } else { p.danger })
+                                                .border_color(if svc.running {
+                                                    p.ok
+                                                } else {
+                                                    p.danger
+                                                })
                                                 .bg(if svc.running { p.bg } else { p.danger_bg })
-                                                .text_color(if svc.running { p.ok } else { p.danger })
+                                                .text_color(if svc.running {
+                                                    p.ok
+                                                } else {
+                                                    p.danger
+                                                })
                                                 .text_size(okami_ui::typeface::text_px(9.5))
                                                 .font_weight(FontWeight::BOLD)
-                                                .child(if svc.running { "ATIVO" } else { "PARADO" }),
+                                                .child(if svc.running {
+                                                    "ATIVO"
+                                                } else {
+                                                    "PARADO"
+                                                }),
                                         ),
                                 )
                                 .child(
@@ -4233,7 +2715,7 @@ impl ChoView {
                         )
                         .child(self.tool_btn(
                             format!("sys-svc-{sid}"),
-                            "󰑐 Reiniciar",
+                            "󰑐 Reiniciar agora",
                             cx.listener(move |this, _, _, cx| {
                                 this.busy_label = Some(format!("Reiniciando {slabel}..."));
                                 cx.notify();
@@ -4250,7 +2732,7 @@ impl ChoView {
                                         match res {
                                             Ok(m) => {
                                                 view.show_toast(m, true, cx);
-                                                view.refresh_tab(ChoTab::System, cx);
+                                                view.refresh_data(ChoTab::System, cx);
                                             }
                                             Err(e) => view.show_toast(e, false, cx),
                                         }
@@ -4262,31 +2744,148 @@ impl ChoView {
                 );
             }
         }
-
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.0))
-            .child(input_box)
-            .child(self.tool_btn("shortcuts-editor","Editar atalhos do Okami…",cx.listener(|this,_,_,cx|{
-                if let Err(e)=crate::packages::edit_config("okami-shortcuts"){this.show_toast(e,false,cx);}
-            })))
-            .when_some(crate::packages::terminal(),|d,term|d.child(div().flex().items_center().gap_3()
-                .child(format!("Terminal · {term}"))
-                .child(self.tool_btn("terminal-config","Editar configuração",cx.listener(move|this,_,_,cx|{
-                    if let Err(e)=crate::packages::edit_config(term){this.show_toast(e,false,cx);}
-                })))))
-
-            .child(self.tool_btn("keyboard-toggle","Abrir ou fechar teclado virtual",cx.listener(|_,_,_,cx|{
-                cx.spawn(async move|this,cx|{
-                    let result=cx.background_executor().spawn(async{crate::helpers::keyboard()}).await;
-                    let _=this.update(cx,|view,cx|match result{Ok(m)=>view.show_toast(m,true,cx),Err(e)=>view.show_toast(e,false,cx)});
-                }).detach();
-            })))
-            .child(self.section_heading("SERVIÇOS EM SEGUNDO PLANO", self.services.len()))
-            .child(svc_col)
+        svc_col
     }
-
+    fn packages_panel(&self, q: &str, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let matches = self
+            .packages
+            .iter()
+            .filter(|pkg| (self.category == 0 || pkg.kind == self.category) && pkg.matches(q));
+        let bytes = matches.clone().map(|p| p.mib).sum::<f64>();
+        let total = matches.clone().count();
+        let pages = total.div_ceil(8).max(1);
+        let page = self.package_page.min(pages - 1);
+        let mut list = div().flex().flex_col().gap_3().child(format!(
+            "{:.1} MiB   ·   {} resultados   ·   {} / {}",
+            bytes,
+            total,
+            page + 1,
+            pages
+        ));
+        let mut filters = div().flex().flex_wrap().gap_2();
+        for (i, label) in ["Todos", "Explícitos", "Dependências", "Órfãos"]
+            .iter()
+            .enumerate()
+        {
+            filters = filters.child(
+                div()
+                    .text_color(if self.category == i {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    })
+                    .child(self.button(format!("cat{i}"), *label, cx, move |v, _| {
+                        v.category = i;
+                        v.package_page = 0;
+                    })),
+            );
+        }
+        list = list.child(filters);
+        if page > 0 {
+            list = list.child(self.tool_btn(
+                "prev-page",
+                "Anterior",
+                cx.listener(move |this, _, _, cx| {
+                    this.package_page = page - 1;
+                    cx.notify();
+                }),
+            ));
+        }
+        if page + 1 < pages {
+            list = list.child(self.tool_btn(
+                "next-page",
+                "Próxima",
+                cx.listener(move |this, _, _, cx| {
+                    this.package_page = page + 1;
+                    cx.notify();
+                }),
+            ));
+        }
+        if self.packages.is_empty() {
+            list = list.child("Aguardando o Pacman ou gerenciador indisponível.")
+        }
+        for (idx, pkg) in matches.skip(page * 8).take(8).enumerate() {
+            let (name, description, metadata) = (&pkg.name, &pkg.desc, &pkg.meta);
+            let package = name.clone();
+            let toggle = package.clone();
+            let open = self.package_detail == *name;
+            list = list.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .py_2()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .child(
+                        div()
+                            .id(("package", idx))
+                            .tab_index(0)
+                            .min_h(px(40.))
+                            .min_w(px(40.))
+                            .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(div().font_weight(FontWeight::BOLD).child(name.clone()))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(p.text_muted)
+                                            .child(description.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(if pkg.blocked {
+                                                p.warn
+                                            } else {
+                                                p.text_muted
+                                            })
+                                            .child(format!("{} · {}", pkg.size, pkg.risk)),
+                                    ),
+                            )
+                            .child(if open { "▴" } else { "▾" })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.package_detail =
+                                    if open { String::new() } else { toggle.clone() };
+                                cx.notify();
+                            })),
+                    )
+                    .when(open, |d| {
+                        d.child(div().text_size(px(12.)).child(metadata.clone()))
+                            .when(!pkg.blocked, |d| {
+                                d.child(
+                                    div()
+                                        .id(("remove-package", idx))
+                                        .tab_index(0)
+                                        .min_h(px(40.))
+                                        .min_w(px(40.))
+                                        .focus_visible(move |s| {
+                                            s.bg(p.selected).text_color(p.accent)
+                                        })
+                                        .cursor_pointer()
+                                        .text_color(p.danger)
+                                        .child("Revisar desinstalação no terminal…")
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Err(e) =
+                                                crate::packages::confirm_remove(&package)
+                                            {
+                                                this.show_toast(e, false, cx);
+                                            }
+                                        })),
+                                )
+                            })
+                    }),
+            );
+        }
+        list
+    }
     // =========================================================================
     // OVERLAYS: TOOL REPORT MODAL & SAFE NETWORK PROFILE EDITOR
     // =========================================================================
@@ -4326,11 +2925,14 @@ impl ChoView {
         div()
             .id("modal-report-backdrop")
             .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                this.report_modal = None;
-                window.focus(&this.focus_handle, cx);
-                cx.notify();
-            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| {
+                    this.report_modal = None;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                }),
+            )
             .absolute()
             .inset_0()
             .bg(gpui::rgba(0x14141466))
@@ -4342,10 +2944,13 @@ impl ChoView {
                 div()
                     .id("modal-report-card")
                     .occlude()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                        window.focus(&this.focus_handle, cx);
-                        cx.stop_propagation();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            window.focus(&this.focus_handle, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
                     .w(px(740.0))
                     .max_h(px(540.0))
                     .overflow_hidden()
@@ -4398,7 +3003,11 @@ impl ChoView {
                                             .text_color(if report.ok { p.ok } else { p.danger })
                                             .text_size(okami_ui::typeface::text_px(10.0))
                                             .font_weight(FontWeight::BOLD)
-                                            .child(if report.ok { "✓ Concluído" } else { "⚠ Atenção" }),
+                                            .child(if report.ok {
+                                                "✓ Concluído"
+                                            } else {
+                                                "⚠ Atenção"
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -4408,6 +3017,12 @@ impl ChoView {
                                                 window.focus(&this.focus_handle, cx);
                                                 cx.notify();
                                             }))
+                                            .tab_index(0)
+                                            .min_h(px(40.))
+                                            .min_w(px(40.))
+                                            .focus_visible(move |s| {
+                                                s.bg(p.selected).text_color(p.accent)
+                                            })
                                             .cursor_pointer()
                                             .px(px(8.0))
                                             .py(px(3.0))
@@ -4415,7 +3030,9 @@ impl ChoView {
                                             .border_color(p.border_subtle)
                                             .bg(p.bg)
                                             .hover(move |s| {
-                                                s.bg(p.hover).border_color(p.border).text_color(p.text)
+                                                s.bg(p.hover)
+                                                    .border_color(p.border)
+                                                    .text_color(p.text)
                                             })
                                             .text_size(okami_ui::typeface::text_px(11.0))
                                             .text_color(p.text_muted)
@@ -4462,7 +3079,11 @@ impl ChoView {
                                 "󰆏 Copiar relatório",
                                 cx.listener(move |this, _, _, cx| {
                                     if copy_to_clipboard(&copy_payload) {
-                                        this.show_toast("✓ Relatório copiado para a área de transferência", true, cx);
+                                        this.show_toast(
+                                            "✓ Relatório copiado para a área de transferência",
+                                            true,
+                                            cx,
+                                        );
                                     } else {
                                         this.show_toast("Falha ao copiar com wl-copy", false, cx);
                                     }
@@ -4476,6 +3097,10 @@ impl ChoView {
                                         window.focus(&this.focus_handle, cx);
                                         cx.notify();
                                     }))
+                                    .tab_index(0)
+                                    .min_h(px(40.))
+                                    .min_w(px(40.))
+                                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .cursor_pointer()
                                     .px(px(12.0))
                                     .py(px(5.0))
@@ -4489,234 +3114,270 @@ impl ChoView {
             )
     }
 
-    fn render_net_editor_modal(
-        &self,
-        ed: &NetProfileEditor,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn profile_fields(&self, ed: &NetProfileEditor, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let is_manual = ed.ipv4_method == "manual";
 
         div()
-            .id("modal-net-backdrop")
-            .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                this.net_editor = None;
-                window.focus(&this.focus_handle, cx);
-                cx.notify();
-            }))
-            .absolute()
-            .inset_0()
-            .bg(gpui::rgba(0x14141466))
+            .w_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .p(px(24.0))
+            .flex_col()
             .child(
                 div()
-                    .id("modal-net-card")
-                    .occlude()
-                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                        window.focus(&this.focus_handle, cx);
-                        cx.stop_propagation();
-                    }))
-                    .w(px(520.0))
-                    .overflow_hidden()
-                    .bg(p.bg)
-                    .border_1()
-                    .border_color(p.border)
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .bg(p.surface)
+                    .border_b_1()
+                    .border_color(p.border_subtle)
                     .flex()
-                    .flex_col()
+                    .items_center()
+                    .justify_between()
                     .child(
                         div()
-                            .px(px(14.0))
-                            .py(px(11.0))
-                            .bg(p.surface)
-                            .border_b_1()
-                            .border_color(p.border_subtle)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .child(
-                                        div()
-                                            .text_size(okami_ui::typeface::text_px(13.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .child(format!("Editar perfil · {}", ed.profile_name)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(okami_ui::typeface::text_px(10.0))
-                                            .text_color(p.ok)
-                                            .child("✓ Protegido: nunca altera auto-negotiate, EEE ou DCB"),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("net-ed-close-x")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.net_editor = None;
-                                        window.focus(&this.focus_handle, cx);
-                                        cx.notify();
-                                    }))
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .border_1()
-                                    .border_color(p.border_subtle)
-                                    .bg(p.bg)
-                                    .hover(move |s| {
-                                        s.bg(p.hover).border_color(p.border).text_color(p.text)
-                                    })
-                                    .text_size(okami_ui::typeface::text_px(11.0))
-                                    .text_color(p.text_muted)
-                                    .child("✕"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .p(px(14.0))
                             .flex()
                             .flex_col()
-                            .gap(px(11.0))
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .id("net-ed-auto")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(e) = this.net_editor.as_mut() {
-                                                    e.ipv4_method = "auto".into();
-                                                    e.focused_field = NetEditField::Dns;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .border_1()
-                                            .border_color(if !is_manual { p.accent } else { p.border_subtle })
-                                            .bg(if !is_manual { p.accent } else { p.bg })
-                                            .text_color(if !is_manual { p.accent_fg } else { p.text })
-                                            .text_size(okami_ui::typeface::text_px(11.0))
-                                            .child("DHCP (Automático)"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("net-ed-manual")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if let Some(e) = this.net_editor.as_mut() {
-                                                    e.ipv4_method = "manual".into();
-                                                    e.focused_field = NetEditField::Ipv4Addr;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .cursor_pointer()
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .border_1()
-                                            .border_color(if is_manual { p.accent } else { p.border_subtle })
-                                            .bg(if is_manual { p.accent } else { p.bg })
-                                            .text_color(if is_manual { p.accent_fg } else { p.text })
-                                            .text_size(okami_ui::typeface::text_px(11.0))
-                                            .child("IP Manual"),
-                                    ),
+                                    .text_size(okami_ui::typeface::text_px(13.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(format!("Editar perfil · {}", ed.profile_name)),
                             )
-                            .when(is_manual, |el| {
-                                el.child(self.input_box(
-                                    "net-field-ip",
-                                    "Endereço IPv4 / máscara (ex: 192.168.1.52/24)",
-                                    &ed.ipv4_addr,
-                                    ed.focused_field == NetEditField::Ipv4Addr,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(e) = this.net_editor.as_mut() {
-                                            e.focused_field = NetEditField::Ipv4Addr;
-                                            cx.notify();
-                                        }
-                                    }),
-                                ))
-                                .child(self.input_box(
-                                    "net-field-gw",
-                                    "Gateway (ex: 192.168.1.1)",
-                                    &ed.ipv4_gw,
-                                    ed.focused_field == NetEditField::Ipv4Gw,
-                                    cx.listener(|this, _, _, cx| {
-                                        if let Some(e) = this.net_editor.as_mut() {
-                                            e.focused_field = NetEditField::Ipv4Gw;
-                                            cx.notify();
-                                        }
-                                    }),
-                                ))
-                            })
-                            .child(self.input_box(
-                                "net-field-dns",
-                                "DNS customizado (vazio = automático · ex: 1.1.1.1, 8.8.8.8)",
-                                &ed.dns,
-                                ed.focused_field == NetEditField::Dns,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(e) = this.net_editor.as_mut() {
-                                        e.focused_field = NetEditField::Dns;
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
-                            .child(self.toggle_pill(
-                                "net-ed-autoconn",
-                                "Conectar automaticamente ao ligar",
-                                ed.autoconnect,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(e) = this.net_editor.as_mut() {
-                                        e.autoconnect = !e.autoconnect;
-                                        cx.notify();
-                                    }
-                                }),
-                            ))
                             .child(
                                 div()
                                     .text_size(okami_ui::typeface::text_px(10.0))
-                                    .text_color(p.text_muted)
-                                    .child("Tab troca campo · Ctrl+U limpa · Ctrl+V cola · Enter salva"),
+                                    .text_color(p.ok)
+                                    .child("✓ Protegido: nunca altera auto-negotiate, EEE ou DCB"),
                             ),
                     )
                     .child(
                         div()
-                            .px(px(14.0))
-                            .py(px(10.0))
-                            .border_t_1()
+                            .id("net-ed-close-x")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.net_editor = None;
+                                window.focus(&this.focus_handle, cx);
+                                cx.notify();
+                            }))
+                            .tab_index(0)
+                            .min_h(px(40.))
+                            .min_w(px(40.))
+                            .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .border_1()
                             .border_color(p.border_subtle)
+                            .bg(p.bg)
+                            .hover(move |s| s.bg(p.hover).border_color(p.border).text_color(p.text))
+                            .text_size(okami_ui::typeface::text_px(11.0))
+                            .text_color(p.text_muted)
+                            .child("✕"),
+                    ),
+            )
+            .child(
+                div()
+                    .p(px(14.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
                             .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(self.tool_btn(
-                                "net-ed-cancel",
-                                "Cancelar",
-                                cx.listener(|this, _, _, cx| {
-                                    this.net_editor = None;
-                                    cx.notify();
-                                }),
-                            ))
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .id("net-ed-save")
+                                    .id("net-ed-auto")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.save_net_editor(cx);
+                                        if let Some(e) = this.net_editor.as_mut() {
+                                            e.ipv4_method = "auto".into();
+                                            e.focused_field = NetEditField::Dns;
+                                            cx.notify();
+                                        }
                                     }))
+                                    .tab_index(0)
+                                    .min_h(px(40.))
+                                    .min_w(px(40.))
+                                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .cursor_pointer()
-                                    .px(px(12.0))
-                                    .py(px(5.0))
-                                    .bg(p.accent)
-                                    .text_color(p.accent_fg)
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .border_1()
+                                    .border_color(if !is_manual {
+                                        p.accent
+                                    } else {
+                                        p.border_subtle
+                                    })
+                                    .bg(if !is_manual { p.accent } else { p.bg })
+                                    .text_color(if !is_manual { p.accent_fg } else { p.text })
                                     .text_size(okami_ui::typeface::text_px(11.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .child("Salvar & Aplicar"),
+                                    .child("DHCP (Automático)"),
+                            )
+                            .child(
+                                div()
+                                    .id("net-ed-manual")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(e) = this.net_editor.as_mut() {
+                                            e.ipv4_method = "manual".into();
+                                            e.focused_field = NetEditField::Ipv4Addr;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .tab_index(0)
+                                    .min_h(px(40.))
+                                    .min_w(px(40.))
+                                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
+                                    .cursor_pointer()
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .border_1()
+                                    .border_color(if is_manual {
+                                        p.accent
+                                    } else {
+                                        p.border_subtle
+                                    })
+                                    .bg(if is_manual { p.accent } else { p.bg })
+                                    .text_color(if is_manual { p.accent_fg } else { p.text })
+                                    .text_size(okami_ui::typeface::text_px(11.0))
+                                    .child("IP Manual"),
                             ),
+                    )
+                    .when(is_manual, |el| {
+                        el.child(self.input_box(
+                            "net-field-ip",
+                            "Endereço IPv4 / máscara (ex: 192.168.1.52/24)",
+                            &ed.ipv4_addr,
+                            ed.focused_field == NetEditField::Ipv4Addr,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(e) = this.net_editor.as_mut() {
+                                    e.focused_field = NetEditField::Ipv4Addr;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(self.input_box(
+                            "net-field-gw",
+                            "Gateway (ex: 192.168.1.1)",
+                            &ed.ipv4_gw,
+                            ed.focused_field == NetEditField::Ipv4Gw,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(e) = this.net_editor.as_mut() {
+                                    e.focused_field = NetEditField::Ipv4Gw;
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                    })
+                    .child(self.input_box(
+                        "net-field-dns",
+                        "DNS customizado (vazio = automático · ex: 1.1.1.1, 8.8.8.8)",
+                        &ed.dns,
+                        ed.focused_field == NetEditField::Dns,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(e) = this.net_editor.as_mut() {
+                                e.focused_field = NetEditField::Dns;
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .children(crate::network::EXTRA_FIELDS.iter().enumerate().map(
+                        |(i, (_, title))| {
+                            self.input_box(
+                                [
+                                    "ipv6-address",
+                                    "ipv6-gateway",
+                                    "ipv6-dns",
+                                    "routes4",
+                                    "routes6",
+                                ][i],
+                                title,
+                                &ed.advanced[i],
+                                ed.focused_field == NetEditField::Extra(i),
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Some(e) = this.net_editor.as_mut() {
+                                        e.focused_field = NetEditField::Extra(i);
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                        },
+                    ))
+                    .when(
+                        matches!(
+                            ed.original.security.as_str(),
+                            "wpa-psk" | "wpa-eap" | "sae" | "owe" | "wpa-eap-suite-b-192"
+                        ),
+                        |d| {
+                            d.child(format!(
+                                "Wi-Fi · {} · desligado mantém a política atual",
+                                ed.original.security
+                            ))
+                            .child(self.toggle_pill(
+                                "net-pmf",
+                                "Exigir proteção dos quadros de gerenciamento (PMF)",
+                                ed.require_pmf,
+                                cx.listener(|v, _, _, cx| {
+                                    if let Some(editor) = v.net_editor.as_mut() {
+                                        editor.require_pmf = !editor.require_pmf;
+                                        cx.notify();
+                                    }
+                                }),
+                            ))
+                        },
+                    )
+                    .child(self.toggle_pill(
+                        "net-ed-autoconn",
+                        "Conectar automaticamente ao ligar",
+                        ed.autoconnect,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(e) = this.net_editor.as_mut() {
+                                e.autoconnect = !e.autoconnect;
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(okami_ui::typeface::text_px(10.0))
+                            .text_color(p.text_muted)
+                            .child("Tab troca campo · Ctrl+U limpa · Ctrl+V cola · Enter salva"),
+                    ),
+            )
+            .child(
+                div()
+                    .px(px(14.0))
+                    .py(px(10.0))
+                    .border_t_1()
+                    .border_color(p.border_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(self.tool_btn(
+                        "net-ed-cancel",
+                        "Cancelar",
+                        cx.listener(|this, _, _, cx| {
+                            this.net_editor = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("net-ed-save")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_net_editor(cx);
+                            }))
+                            .tab_index(0)
+                            .min_h(px(40.))
+                            .min_w(px(40.))
+                            .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
+                            .cursor_pointer()
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .bg(p.accent)
+                            .text_color(p.accent_fg)
+                            .text_size(okami_ui::typeface::text_px(11.0))
+                            .font_weight(FontWeight::BOLD)
+                            .child("Salvar e aplicar agora"),
                     ),
             )
     }
@@ -4795,6 +3456,10 @@ impl ChoView {
         let p = self.palette;
         div()
             .id(id)
+            .tab_index(0)
+            .min_h(px(40.))
+            .min_w(px(40.))
+            .focus_visible(move |s| s.border_color(p.accent))
             .on_click(on_click)
             .cursor_pointer()
             .px(px(10.0))
@@ -4818,6 +3483,10 @@ impl ChoView {
         let p = self.palette;
         div()
             .id(id)
+            .tab_index(0)
+            .min_h(px(40.))
+            .min_w(px(40.))
+            .focus_visible(move |s| s.border_color(p.accent))
             .on_click(on_click)
             .cursor_pointer()
             .px(px(11.0))
@@ -4828,76 +3497,10 @@ impl ChoView {
             .bg(if on { p.accent } else { p.bg })
             .text_color(if on { p.accent_fg } else { p.text_muted })
             .text_size(okami_ui::typeface::text_px(11.0))
-            .when(!on, |el| el.hover(move |s| s.bg(p.hover).border_color(p.border)))
+            .when(!on, |el| {
+                el.hover(move |s| s.bg(p.hover).border_color(p.border))
+            })
             .child(format!("{} {}", if on { "✓" } else { "○" }, label))
-    }
-
-    fn stepper_card(
-        &self,
-        id_prefix: &'static str,
-        label: &'static str,
-        value: String,
-        on_dec: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-        on_inc: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-    ) -> impl IntoElement {
-        let p = self.palette;
-        div()
-            .flex_1()
-            .min_w(px(155.0))
-            .p(px(10.0))
-            .rounded(px(p.radius))
-            .border_1()
-            .border_color(p.border_subtle)
-            .bg(p.bg)
-            .flex()
-            .flex_col()
-            .gap(px(6.0))
-            .child(
-                div()
-                    .text_size(okami_ui::typeface::text_px(10.0))
-                    .text_color(p.text_muted)
-                    .child(label),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .id(format!("{id_prefix}-dec"))
-                            .on_click(on_dec)
-                            .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .hover(move |s| s.bg(p.hover).border_color(p.accent))
-                            .text_size(okami_ui::typeface::text_px(12.0))
-                            .child("−"),
-                    )
-                    .child(
-                        div()
-                            .text_size(okami_ui::typeface::text_px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(value),
-                    )
-                    .child(
-                        div()
-                            .id(format!("{id_prefix}-inc"))
-                            .on_click(on_inc)
-                            .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(3.0))
-                            .rounded(px(6.0))
-                            .border_1()
-                            .border_color(p.border_subtle)
-                            .hover(move |s| s.bg(p.hover).border_color(p.accent))
-                            .text_size(okami_ui::typeface::text_px(12.0))
-                            .child("+"),
-                    ),
-            )
     }
 
     fn input_box(
@@ -4950,71 +3553,8 @@ impl ChoView {
 
 impl Render for ChoView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.palette = Palette::okami();
+        self.palette = self.preview_palette();
         let p = self.palette;
-
-        let tab_body = match self.active_tab {
-            ChoTab::Suite => {
-                let mut list=div().flex().flex_col().gap_4().child("Fumi")
-                    .child(self.tool_btn("fumi-settings","Fonte e pauta",cx.listener(|this,_,_,cx|{
-                        if Command::new("fumi").arg("--settings").spawn().is_err(){this.show_toast("Fumi indisponível",false,cx);}
-                    }))).child("Suzu   ·   Duração das notificações");
-                for (seconds,label) in [("3","3 segundos"),("5","5 segundos"),("10","10 segundos"),("0","Até clicar")] {
-                    list=list.child(self.tool_btn(format!("suzu-{seconds}"),label,cx.listener(move |this,_,_,cx|{
-                        let ok=Command::new("suzu").args(["--timeout",seconds]).status().is_ok_and(|s|s.success());
-                        this.show_toast(if ok{"Duração atualizada"}else{"Suzu indisponível"},ok,cx);
-                    })));
-                }
-                list.into_any_element()
-            }
-            ChoTab::Packages=>{
-                let q=self.package_query.to_lowercase();
-                let matches=self.packages.iter().filter(|(n,d,_)|n.contains(&q)||d.to_lowercase().contains(&q));
-                let total=matches.clone().count();
-                let pages=total.div_ceil(60).max(1);
-                let page=self.package_page.min(pages-1);
-                let mut list=div().flex().flex_col().gap_3().child(format!("Pesquisar  ›  {}│   ·   {} resultados   ·   {} / {}",self.package_query,total,page+1,pages));
-                if page>0 { list=list.child(self.tool_btn("prev-page","Anterior",cx.listener(move|this,_,_,cx|{this.package_page=page-1;cx.notify();}))); }
-                if page+1<pages { list=list.child(self.tool_btn("next-page","Próxima",cx.listener(move|this,_,_,cx|{this.package_page=page+1;cx.notify();}))); }
-                if self.packages.is_empty(){list=list.child("Aguardando o Pacman ou gerenciador indisponível.")}
-                for (idx,(name,description,metadata)) in matches.skip(page*60).take(60).enumerate(){
-                    let package=name.clone();
-                    let toggle=package.clone();
-                    let open=self.package_detail==*name;
-                    list=list.child(div().flex().flex_col().py_2().gap_2().border_b_1().border_color(p.border_subtle)
-                        .child(div().id(("package",idx)).cursor_pointer().flex().items_center().justify_between()
-                            .child(div().flex_1().child(div().font_weight(FontWeight::BOLD).child(name.clone())).child(div().text_size(px(13.)).text_color(p.text_muted).child(description.clone())))
-                            .child(if open{"▴"}else{"▾"}).on_click(cx.listener(move|this,_,_,cx|{this.package_detail=if open{String::new()}else{toggle.clone()};cx.notify();})))
-                        .when(open,|d|d.child(div().text_size(px(12.)).child(metadata.clone()))
-                            .child(div().id(("remove-package",idx)).cursor_pointer().text_color(p.danger).child("Revisar desinstalação no terminal…").on_click(cx.listener(move|this,_,_,cx|{
-                                if let Err(e)=crate::packages::confirm_remove(&package){this.show_toast(e,false,cx);}
-                            })))));
-                }
-                list.into_any_element()
-            },
-            ChoTab::User | ChoTab::About | ChoTab::Tail => {
-                let mut lines=self.details.lines().filter(|s|!s.is_empty());
-                let title=lines.next().unwrap_or("—");
-                let mut page=div().px_3().py_2().flex().flex_col().gap_3()
-                    .child(div().text_size(px(28.)).text_color(p.accent).font_family("DejaVu Serif").child(title.to_string()));
-                for (i,line) in lines.enumerate(){
-                    let (key,value)=if self.active_tab==ChoTab::About{
-                        (["Tecnologias","Kernel","Computador","Em atividade",""].get(i).copied().unwrap_or(""),line)
-                    }else{line.split_once("  ").unwrap_or(("",line))};
-                    page=page.child(div().py_3().border_b_1().border_color(p.border_subtle).flex().flex_wrap().gap_3()
-                        .child(div().w(px(145.)).text_size(px(13.)).text_color(p.text_muted).child(key.to_owned()))
-                        .child(div().flex_1().text_size(okami_ui::typeface::text_px(15.)).child(value.trim().to_string())));
-                }
-                page.into_any_element()
-            },
-            ChoTab::Themes => self.render_themes_tab(cx).into_any_element(),
-            ChoTab::Visual => self.render_visual_tab(cx).into_any_element(),
-            ChoTab::Display => self.render_display_tab(cx).into_any_element(),
-            ChoTab::Mixer | ChoTab::Audio => self.render_audio_tab(cx).into_any_element(),
-            ChoTab::Network => self.render_network_tab(cx).into_any_element(),
-            ChoTab::Apps => self.render_apps_tab(cx).into_any_element(),
-            ChoTab::System => self.render_system_tab(cx).into_any_element(),
-        };
 
         div()
             .id("cho-root")
@@ -5028,40 +3568,25 @@ impl Render for ChoView {
             .font_family(p.font_family)
             .overflow_hidden()
             .flex()
-            .child(self.render_sidebar(cx))
             .child(
-                // Cartão principal flutuante estilo Ardia translúcido
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .py(px(8.0))
-                    .pr(px(8.0))
-                    .flex()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .rounded(px(p.card_radius))
-                            .bg(translucent_bg(&p.raw))
-                            .border_1()
-                            .border_color(translucent_border(&p.raw))
-                            .overflow_hidden()
-                            .flex()
-                            .flex_col()
-                            .child(self.render_header(cx))
-                            .child(
-                                div()
-                                    .id("cho-content-scroll")
-                                    .track_scroll(&self.content_scroll)
-                                    .flex_1()
-                                    .min_h_0()
-                                    .overflow_y_scroll()
-                                    .p(px(20.0))
-                                    .child(div().child(tab_body).with_animation(format!("page-{}",self.active_tab.tag()),gpui::Animation::new(Duration::from_millis(180)),|d,t|d.opacity(0.55+0.45*t).pt(px(8.*(1.-t))))),
-                            ),
-                    ),
+                // Moldura única para a bancada.
+                div().flex_1().min_w_0().h_full().p(px(4.0)).flex().child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .rounded(px(p.card_radius))
+                        .bg(p.bg)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .overflow_hidden()
+                        .flex()
+                        .flex_col()
+                        .child(self.board_header(_window.viewport_size().width < px(700.), cx))
+                        .child(self.groups(cx))
+                        .child(self.board_body(_window.viewport_size().width.into(), cx))
+                        .child(self.footer(cx)),
+                ),
             )
             // Handles de redimensionamento livre nas 4 bordas e 4 cantos
             .child(
@@ -5073,7 +3598,9 @@ impl Render for ChoView {
                     .right(px(10.0))
                     .h(px(5.0))
                     .cursor_ns_resize()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::Top)),
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        w.start_window_resize(ResizeEdge::Top)
+                    }),
             )
             .child(
                 div()
@@ -5084,7 +3611,9 @@ impl Render for ChoView {
                     .right(px(10.0))
                     .h(px(5.0))
                     .cursor_ns_resize()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::Bottom)),
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        w.start_window_resize(ResizeEdge::Bottom)
+                    }),
             )
             .child(
                 div()
@@ -5095,7 +3624,9 @@ impl Render for ChoView {
                     .bottom(px(10.0))
                     .w(px(5.0))
                     .cursor_ew_resize()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::Left)),
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        w.start_window_resize(ResizeEdge::Left)
+                    }),
             )
             .child(
                 div()
@@ -5106,7 +3637,9 @@ impl Render for ChoView {
                     .bottom(px(10.0))
                     .w(px(5.0))
                     .cursor_ew_resize()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::Right)),
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        w.start_window_resize(ResizeEdge::Right)
+                    }),
             )
             .child(
                 div()
@@ -5117,7 +3650,9 @@ impl Render for ChoView {
                     .w(px(10.0))
                     .h(px(10.0))
                     .cursor_nwse_resize()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::TopLeft)),
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        w.start_window_resize(ResizeEdge::TopLeft)
+                    }),
             )
             .child(
                 div()
@@ -5128,7 +3663,9 @@ impl Render for ChoView {
                     .w(px(10.0))
                     .h(px(10.0))
                     .cursor_nesw_resize()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::TopRight)),
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        w.start_window_resize(ResizeEdge::TopRight)
+                    }),
             )
             .child(
                 div()
@@ -5139,7 +3676,9 @@ impl Render for ChoView {
                     .w(px(10.0))
                     .h(px(10.0))
                     .cursor_nesw_resize()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::BottomLeft)),
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        w.start_window_resize(ResizeEdge::BottomLeft)
+                    }),
             )
             .child(
                 div()
@@ -5150,11 +3689,10 @@ impl Render for ChoView {
                     .w(px(10.0))
                     .h(px(10.0))
                     .cursor_nwse_resize()
-                    .on_mouse_down(MouseButton::Left, |_, w, _| w.start_window_resize(ResizeEdge::BottomRight)),
+                    .on_mouse_down(MouseButton::Left, |_, w, _| {
+                        w.start_window_resize(ResizeEdge::BottomRight)
+                    }),
             )
-            .when_some(self.net_editor.clone(), |el, ed| {
-                el.child(self.render_net_editor_modal(&ed, cx))
-            })
             .when_some(self.report_modal.clone(), |el, rep| {
                 el.child(self.render_report_modal(&rep, cx))
             })
@@ -5313,11 +3851,18 @@ fn parse_cli_args() -> (ChoTab, bool) {
 }
 
 pub fn run() {
-    if std::env::args().any(|a|a=="--restore-wallpaper"){crate::helpers::restore();return;}
-    if std::env::args().any(|a|a=="--keyboard"){
-        if let Err(e)=crate::helpers::keyboard(){
+    if std::env::args().any(|a| a == "--restore-wallpaper") {
+        crate::helpers::restore();
+        return;
+    }
+    if std::env::args().any(|a| a == "--keyboard-popup") {
+        crate::keyboard::run();
+        return;
+    }
+    if std::env::args().any(|a| a == "--keyboard") {
+        if let Err(e) = crate::helpers::keyboard() {
             eprintln!("{e}");
-            let _=Command::new("notify-send").args(["Cho",&e]).status();
+            let _ = Command::new("notify-send").args(["Cho", &e]).status();
         }
         return;
     }

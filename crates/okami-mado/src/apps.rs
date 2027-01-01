@@ -1,8 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::CString;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AppCategory {
@@ -82,26 +87,170 @@ pub struct AppEntry {
     pub generic: String,
     pub comment: String,
     pub exec: String,
+    pub working_dir: Option<String>,
     pub terminal: bool,
     pub category: AppCategory,
     pub icon: &'static str,
     pub keywords: String,
 }
 
-pub fn scan_desktop_apps(overrides: &HashMap<String, String>) -> Vec<AppEntry> {
+/// Linux `inotify` watcher for XDG `.desktop` application folders.
+pub struct DesktopWatcher {
+    fd: i32,
+}
+
+impl DesktopWatcher {
+    pub fn watch_dirs(dirs: &[PathBuf]) -> Option<Self> {
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return None;
+        }
+        let mask = libc::IN_CREATE
+            | libc::IN_DELETE
+            | libc::IN_MODIFY
+            | libc::IN_MOVED_TO
+            | libc::IN_MOVED_FROM;
+        let mut added = 0usize;
+        for dir in dirs {
+            if !dir.is_dir() {
+                continue;
+            }
+            if let Ok(cpath) = CString::new(dir.as_os_str().as_encoded_bytes()) {
+                let wd = unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), mask) };
+                if wd >= 0 {
+                    added += 1;
+                }
+            }
+        }
+        if added == 0 {
+            unsafe { libc::close(fd) };
+            return None;
+        }
+        Some(Self { fd })
+    }
+
+    /// Drains pending inotify events and returns true if any directory changed.
+    pub fn poll_changed(&self) -> bool {
+        let mut buf = [0u8; 4096];
+        let mut changed = false;
+        loop {
+            let n = unsafe { libc::read(self.fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                changed = true;
+            } else {
+                break;
+            }
+        }
+        changed
+    }
+}
+
+impl Drop for DesktopWatcher {
+    fn drop(&mut self) {
+        unsafe { libc::close(self.fd) };
+    }
+}
+
+static DESKTOP_DIRTY: AtomicBool = AtomicBool::new(true);
+static DESKTOP_CACHE: OnceLock<Mutex<Vec<AppEntry>>> = OnceLock::new();
+static WATCHER_STARTED: OnceLock<()> = OnceLock::new();
+
+fn start_desktop_watcher_once(dirs: Vec<PathBuf>) {
+    WATCHER_STARTED.get_or_init(|| {
+        if let Some(watcher) = DesktopWatcher::watch_dirs(&dirs) {
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    if watcher.poll_changed() {
+                        DESKTOP_DIRTY.store(true, Ordering::SeqCst);
+                    }
+                }
+            });
+        }
+    });
+}
+
+fn desktop_app_dirs() -> Vec<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let dirs = [
-        PathBuf::from(&home).join(".local/share/applications"),
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let data_home = std::env::var("XDG_DATA_HOME")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(&home).join(".local/share"));
+    dirs.push(data_home.join("applications"));
+    dirs.push(PathBuf::from(&home).join(".local/share/flatpak/exports/share/applications"));
+
+    let data_dirs = std::env::var("XDG_DATA_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    for base in data_dirs.split(':').filter(|s| !s.is_empty()) {
+        let cand = PathBuf::from(base).join("applications");
+        if !dirs.contains(&cand) {
+            dirs.push(cand);
+        }
+    }
+    for extra in [
         PathBuf::from("/usr/local/share/applications"),
         PathBuf::from("/usr/share/applications"),
         PathBuf::from("/var/lib/flatpak/exports/share/applications"),
-    ];
+    ] {
+        if !dirs.contains(&extra) {
+            dirs.push(extra);
+        }
+    }
+    dirs
+}
 
+pub fn scan_desktop_apps(overrides: &HashMap<String, String>) -> Vec<AppEntry> {
+    let dirs = desktop_app_dirs();
+    start_desktop_watcher_once(dirs.clone());
+    let cache = DESKTOP_CACHE.get_or_init(|| Mutex::new(Vec::new()));
+    let mut base_apps = if DESKTOP_DIRTY.swap(false, Ordering::SeqCst) {
+        let fresh = scan_desktop_apps_in_dirs(&dirs, &HashMap::new());
+        if let Ok(mut guard) = cache.lock() {
+            *guard = fresh.clone();
+        }
+        fresh
+    } else {
+        cache
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| scan_desktop_apps_in_dirs(&dirs, &HashMap::new()))
+    };
+
+    for entry in &mut base_apps {
+        if let Some(ov) = overrides.get(&entry.id).and_then(|k| AppCategory::from_key(k)) {
+            entry.category = ov;
+        }
+    }
+    let mut apps = base_apps;
+
+    for app in okami_theme::AppId::ALL {
+        let key=app.key();
+        let id=format!("{key}.desktop");
+        if let Some(entry)=apps.iter_mut().find(|a|a.id==id){
+            if !overrides.contains_key(&id){entry.category=AppCategory::Okami;}
+        }else{
+            let command=match key{"obi"|"hibiki"|"mado"=>"cho --tab sistema".to_string(),"suzu"=>"suzu --toggle".into(),_=>key.to_string()};
+            let category=overrides.get(&id).and_then(|s|AppCategory::from_key(s)).unwrap_or(AppCategory::Okami);
+            apps.push(AppEntry{id,name:key.to_string(),generic:app.role_pt().into(),comment:app.role_pt().into(),exec:command,working_dir:None,terminal:false,category,icon:"",keywords:"okami".into()});
+        }
+    }
+    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    apps
+}
+
+fn scan_desktop_apps_in_dirs(
+    dirs: &[PathBuf],
+    overrides: &HashMap<String, String>,
+) -> Vec<AppEntry> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut apps: Vec<AppEntry> = Vec::new();
 
     for dir in dirs {
-        let Ok(rd) = fs::read_dir(&dir) else {
+        let Ok(rd) = fs::read_dir(dir) else {
             continue;
         };
         for item in rd.flatten() {
@@ -112,32 +261,18 @@ pub fn scan_desktop_apps(overrides: &HashMap<String, String>) -> Vec<AppEntry> {
             let Some(id) = path.file_name().map(|s| s.to_string_lossy().into_owned()) else {
                 continue;
             };
-            // Skip self and non-interactive helper entries
-            if id == "mado.desktop" || seen.contains(&id) {
+            // Skip self and entries already shadowed by a higher-precedence XDG directory
+            if id == "mado.desktop" || !seen.insert(id.clone()) {
                 continue;
             }
             if let Some(mut entry) = parse_desktop_file(&path, &id) {
                 if let Some(ov) = overrides.get(&id).and_then(|k| AppCategory::from_key(k)) {
                     entry.category = ov;
                 }
-                seen.insert(id);
                 apps.push(entry);
             }
         }
     }
-
-    for app in okami_theme::AppId::ALL {
-        let key=app.key();
-        let id=format!("{key}.desktop");
-        if let Some(entry)=apps.iter_mut().find(|a|a.id==id){
-            if !overrides.contains_key(&id){entry.category=AppCategory::Okami;}
-        }else{
-            let command=match key{"obi"|"hibiki"|"mado"=>"cho --tab sistema".to_string(),"suzu"=>"suzu --toggle".into(),_=>key.to_string()};
-            let category=overrides.get(&id).and_then(|s|AppCategory::from_key(s)).unwrap_or(AppCategory::Okami);
-            apps.push(AppEntry{id,name:key.to_string(),generic:app.role_pt().into(),comment:app.role_pt().into(),exec:command,terminal:false,category,icon:"",keywords:"okami".into()});
-        }
-    }
-    apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
     apps
 }
 
@@ -150,6 +285,10 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<AppEntry> {
     let mut generic = String::new();
     let mut comment = String::new();
     let mut exec = String::new();
+    let mut try_exec = String::new();
+    let mut working_dir = String::new();
+    let mut only_show_in = String::new();
+    let mut not_show_in = String::new();
     let mut categories = String::new();
     let mut keywords = String::new();
     let mut no_display = false;
@@ -182,6 +321,10 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<AppEntry> {
             "Comment" if comment.is_empty() => comment = v.to_string(),
             "Comment[pt_BR]" => comment = v.to_string(),
             "Exec" => exec = v.to_string(),
+            "TryExec" => try_exec = v.to_string(),
+            "Path" => working_dir = v.to_string(),
+            "OnlyShowIn" => only_show_in = v.to_string(),
+            "NotShowIn" => not_show_in = v.to_string(),
             "Categories" => categories = v.to_string(),
             "Keywords" | "Keywords[pt_BR]" => {
                 keywords.push(' ');
@@ -195,6 +338,15 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<AppEntry> {
     }
 
     if entry_type != "Application" || no_display || hidden || exec.is_empty() {
+        return None;
+    }
+
+    if !try_exec.is_empty() && !executable_exists(&try_exec) {
+        return None;
+    }
+
+    let cur_desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
+    if !desktop_allowed(&cur_desktop, &only_show_in, &not_show_in) {
         return None;
     }
 
@@ -217,11 +369,52 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<AppEntry> {
         generic,
         comment,
         exec,
+        working_dir: (!working_dir.is_empty()).then_some(working_dir),
         terminal,
         category,
         icon,
         keywords,
     })
+}
+
+fn executable_exists(bin: &str) -> bool {
+    let p = Path::new(bin);
+    if p.components().count() > 1 {
+        return p.is_file();
+    }
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return false;
+    };
+    std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file())
+}
+
+fn desktop_allowed(current_desktop: &str, only_show_in: &str, not_show_in: &str) -> bool {
+    let cur: Vec<&str> = current_desktop
+        .split(':')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !only_show_in.is_empty() {
+        let allowed: Vec<&str> = only_show_in
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !allowed.is_empty() && !cur.iter().any(|c| allowed.iter().any(|a| a.eq_ignore_ascii_case(c))) {
+            return false;
+        }
+    }
+    if !not_show_in.is_empty() {
+        let denied: Vec<&str> = not_show_in
+            .split(';')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if cur.iter().any(|c| denied.iter().any(|d| d.eq_ignore_ascii_case(c))) {
+            return false;
+        }
+    }
+    true
 }
 
 fn classify_category(id: &str, name: &str, cats: &str) -> AppCategory {
@@ -325,19 +518,31 @@ fn pick_app_glyph(id: &str, name: &str, cat: AppCategory) -> &'static str {
     }
 }
 
+pub(crate) fn search_key(text: &str) -> String {
+    use unicode_normalization::{UnicodeNormalization, char::is_combining_mark};
+    if text.is_ascii() { return text.to_ascii_lowercase(); }
+    text.nfd().filter(|c| !is_combining_mark(*c)).flat_map(char::to_lowercase).collect()
+}
+
+#[test]
+fn search_handles_accents() {
+    assert_eq!(search_key("Música"), "musica");
+    assert_eq!(search_key("Configurações"), "configuracoes");
+}
+
 /// Fuzzy score: higher is better, None means no match.
 pub fn score_app(app: &AppEntry, query: &str, usage: u32) -> Option<i32> {
-    let q = query.trim().to_lowercase();
+    let q = search_key(&query.trim());
     if q.is_empty() {
         return Some(usage as i32);
     }
-    let name_low = app.name.to_lowercase();
-    let id_low = app.id.to_lowercase();
+    let name_low = search_key(&app.name);
+    let id_low = search_key(&app.id);
     let meta_low = format!(
         "{} {} {}",
-        app.generic.to_lowercase(),
-        app.comment.to_lowercase(),
-        app.keywords.to_lowercase()
+        search_key(&app.generic),
+        search_key(&app.comment),
+        search_key(&app.keywords)
     );
 
     let base = if name_low == q {
@@ -369,28 +574,51 @@ fn is_subsequence(needle: &str, haystack: &str) -> bool {
     true
 }
 
-/// Launches a .desktop entry detached cleanly from mado.
+fn detach_session(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
+}
+
+/// Launches a .desktop entry detached cleanly from mado, forwarding activation tokens.
 pub fn launch_app(app: &AppEntry) -> Result<(), String> {
+    let token = std::env::var("XDG_ACTIVATION_TOKEN").ok();
+    launch_app_with_token(app, token.as_deref())
+}
+
+pub fn launch_app_with_token(app: &AppEntry, activation_token: Option<&str>) -> Result<(), String> {
     let cleaned = strip_field_codes(&app.exec);
     let args = split_exec_args(&cleaned);
     let Some((bin, rest)) = args.split_first() else {
         return Err("Comando Exec vazio".into());
     };
 
-    if app.terminal {
-        let mut cmd = Command::new("kitty");
-        cmd.arg("-e").arg(bin).args(rest);
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Falha ao abrir {} no terminal: {e}", app.name))?;
-        return Ok(());
-    }
+    let mut cmd = if app.terminal {
+        let mut c = Command::new("kitty");
+        c.arg("-e").arg(bin).args(rest);
+        c
+    } else {
+        let mut c = Command::new(bin);
+        c.args(rest);
+        c
+    };
 
-    Command::new(bin)
-        .args(rest)
-        .stdin(Stdio::null())
+    if let Some(dir) = app.working_dir.as_deref() {
+        let p = Path::new(dir);
+        if p.is_dir() {
+            cmd.current_dir(p);
+        }
+    }
+    if let Some(tok) = activation_token.map(str::trim).filter(|s| !s.is_empty()) {
+        cmd.env("XDG_ACTIVATION_TOKEN", tok);
+        cmd.env("DESKTOP_STARTUP_ID", tok);
+    }
+    detach_session(&mut cmd);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -399,9 +627,10 @@ pub fn launch_app(app: &AppEntry) -> Result<(), String> {
 }
 
 pub fn spawn_detached(bin: &str, args: &[&str]) -> Result<(), String> {
-    Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    detach_session(&mut cmd);
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -771,6 +1000,7 @@ mod tests {
             generic: "Chat".into(),
             comment: "Mensagens".into(),
             exec: "discord".into(),
+            working_dir: None,
             terminal: false,
             category: AppCategory::Internet,
             icon: "󰙯",
@@ -787,6 +1017,65 @@ mod tests {
         assert_eq!(classify_category("steam", "Steam", "Game;"), AppCategory::Jogos);
         assert_eq!(classify_category("kitty", "Kitty", "System;TerminalEmulator;"), AppCategory::Codigo);
         assert_eq!(classify_category("mpv", "mpv", "AudioVideo;Player;"), AppCategory::Midia);
+    }
+
+    #[test]
+    fn xdg_precedence_local_nodisplay_hides_global_entry() {
+        let dir = std::env::temp_dir().join(format!("mado-xdg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let local = dir.join("local");
+        let global = dir.join("global");
+        fs::create_dir_all(&local).unwrap();
+        fs::create_dir_all(&global).unwrap();
+
+        fs::write(
+            global.join("demo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Demo Global\nExec=demo\n",
+        )
+        .unwrap();
+        fs::write(
+            global.join("keep.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Keep\nExec=keep\n",
+        )
+        .unwrap();
+        fs::write(
+            local.join("demo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Demo Oculto\nExec=demo\nNoDisplay=true\n",
+        )
+        .unwrap();
+
+        let apps = scan_desktop_apps_in_dirs(&[local, global], &HashMap::new());
+        assert!(apps.iter().all(|a| a.id != "demo.desktop"));
+        assert!(apps.iter().any(|a| a.id == "keep.desktop"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn try_exec_and_desktop_filters_work() {
+        assert!(executable_exists("sh"));
+        assert!(!executable_exists("definitely-nonexistent-okami-bin-999"));
+        assert!(desktop_allowed("Hyprland", "Hyprland;Sway;", ""));
+        assert!(!desktop_allowed("Hyprland", "GNOME;KDE;", ""));
+        assert!(!desktop_allowed("Hyprland", "", "Hyprland;"));
+        assert!(desktop_allowed("Hyprland", "", "GNOME;"));
+    }
+
+    #[test]
+    fn inotify_desktop_watcher_detects_new_entry() {
+        let dir = std::env::temp_dir().join(format!("mado-inotify-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let watcher = DesktopWatcher::watch_dirs(std::slice::from_ref(&dir)).expect("inotify");
+        assert!(!watcher.poll_changed());
+        fs::write(
+            dir.join("novo.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Novo\nExec=true\n",
+        )
+        .unwrap();
+        assert!(watcher.poll_changed());
+        assert!(!watcher.poll_changed());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

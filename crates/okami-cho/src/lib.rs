@@ -9,6 +9,8 @@ pub fn run() {
     app_main::run();
 }
 mod packages;
+mod tailscale;
 mod helpers;
 mod meter;
 mod bluetooth;
+mod keyboard;

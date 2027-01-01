@@ -2,6 +2,7 @@
 
 mod app_main;
 mod daemon;
+mod events;
 mod protocol;
 mod ui;
 

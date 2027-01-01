@@ -2,7 +2,8 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
@@ -231,7 +232,12 @@ pub fn format_timestamp(secs: i64) -> String {
     )
 }
 
-pub fn classify_file(name: &str, is_dir: bool, is_symlink: bool, mode: u32) -> (&'static str, String) {
+pub fn classify_file(
+    name: &str,
+    is_dir: bool,
+    is_symlink: bool,
+    mode: u32,
+) -> (&'static str, String) {
     if is_dir {
         if is_symlink {
             return ("󰉋", "Link de Pasta".into());
@@ -393,7 +399,8 @@ pub fn read_dir_entries(
     folders_first: bool,
     dir_sizes: &HashMap<PathBuf, u64>,
 ) -> Result<Vec<FileEntry>, String> {
-    let rd = fs::read_dir(dir).map_err(|e| format!("Não foi possível abrir {}: {e}", dir.display()))?;
+    let rd =
+        fs::read_dir(dir).map_err(|e| format!("Não foi possível abrir {}: {e}", dir.display()))?;
     let mut entries = Vec::with_capacity(64);
     for item in rd {
         let item = item.map_err(|e| e.to_string())?;
@@ -453,7 +460,10 @@ pub fn sort_entries(
             SortColumn::Permissions => (a.mode & 0o777).cmp(&(b.mode & 0o777)),
             SortColumn::Owner => a.owner_str.cmp(&b.owner_str),
             SortColumn::Extension => cmp_ci(&a.extension, &b.extension),
-            SortColumn::Created => a.created_secs.unwrap_or(0).cmp(&b.created_secs.unwrap_or(0)),
+            SortColumn::Created => a
+                .created_secs
+                .unwrap_or(0)
+                .cmp(&b.created_secs.unwrap_or(0)),
         };
         let ord = if desc { ord.reverse() } else { ord };
         ord.then_with(|| cmp_ci(&a.name, &b.name))
@@ -511,7 +521,14 @@ fn collect_recursive(
     if depth > 14 {
         return Ok(());
     }
-    let entries = read_dir_entries(dir, show_hidden, sort_col, sort_desc, folders_first, dir_sizes)?;
+    let entries = read_dir_entries(
+        dir,
+        show_hidden,
+        sort_col,
+        sort_desc,
+        folders_first,
+        dir_sizes,
+    )?;
     let query_ascii = query.is_ascii();
     for entry in entries {
         let is_exp = entry.is_dir && expanded.contains(&entry.path);
@@ -757,7 +774,27 @@ fn rename_new(src: &Path, dst: &Path) -> std::io::Result<()> {
     if rc == 0 {
         Ok(())
     } else {
-        Err(std::io::Error::last_os_error())
+        Err(rename_failure(std::io::Error::last_os_error(), dst))
+    }
+}
+
+fn rename_failure(error: std::io::Error, dst: &Path) -> std::io::Error {
+    use std::io::{Error, ErrorKind};
+    if !matches!(
+        error.raw_os_error(),
+        Some(libc::ENOSYS | libc::EOPNOTSUPP | libc::EINVAL)
+    ) {
+        return error;
+    }
+    // A lookup can clarify a conflict, never authorize a replacing rename.
+    match fs::symlink_metadata(dst) {
+        Ok(_) => Error::new(ErrorKind::AlreadyExists, "Destino ocupado"),
+        Err(e) if e.kind() != ErrorKind::NotFound => e,
+        Err(_) if error.raw_os_error() == Some(libc::EINVAL) => error,
+        Err(_) => Error::new(
+            ErrorKind::Unsupported,
+            format!("Sistema de arquivos sem renomeação exclusiva segura: {error}"),
+        ),
     }
 }
 
@@ -767,10 +804,15 @@ fn next_stage_dir(dst: &Path) -> Result<PathBuf, String> {
     for _ in 0..1024 {
         let seq = NEXT.fetch_add(1, AtomicOrdering::Relaxed);
         let stage = dst.with_file_name(format!(".tana-{pid}-{seq}"));
-        match fs::create_dir(&stage) {
+        match fs::DirBuilder::new().mode(0o700).create(&stage) {
             Ok(()) => return Ok(stage),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("Erro ao preparar staging para {}: {e}", dst.display())),
+            Err(e) => {
+                return Err(format!(
+                    "Erro ao preparar staging para {}: {e}",
+                    dst.display()
+                ));
+            }
         }
     }
     Err(format!(
@@ -779,23 +821,44 @@ fn next_stage_dir(dst: &Path) -> Result<PathBuf, String> {
     ))
 }
 
-fn cleanup_stage(stage: &Path) {
+fn cleanup_stage(stage: &Path) -> std::io::Result<()> {
     if fs::remove_dir_all(stage).is_ok() {
-        return;
+        return Ok(());
     }
     let mut stack = vec![stage.to_path_buf()];
     while let Some(dir) = stack.pop() {
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let p = ent.path();
-                if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir()) {
-                    stack.push(p);
-                }
+        let handle = fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&dir)?;
+        handle.set_permissions(fs::Permissions::from_mode(0o700))?;
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                stack.push(entry.path());
             }
         }
     }
-    let _ = fs::remove_dir_all(stage);
+    fs::remove_dir_all(stage)
+}
+
+fn finish_stage(stage: &Path, result: Result<(), String>) -> Result<(), String> {
+    match (result, cleanup_stage(stage)) {
+        (result, Ok(())) => result,
+        (result, Err(e)) => Err(format!(
+            "{}; falha ao limpar {}: {e}",
+            result.err().unwrap_or_else(|| "Destino publicado".into()),
+            stage.display()
+        )),
+    }
+}
+
+fn sync_directory(dir: &Path) -> std::io::Result<()> {
+    fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(dir)?
+        .sync_all()
 }
 
 const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
@@ -896,10 +959,20 @@ pub fn move_new(src: &Path, dst: &Path, progress: &TransferProgress) -> Result<(
         Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {}
         Err(e) => return Err(format!("Erro ao mover {}: {e}", src.display())),
     }
+    move_across_volumes(src, dst, progress, sync_directory)
+}
+
+fn move_across_volumes(
+    src: &Path,
+    dst: &Path,
+    progress: &TransferProgress,
+    sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
     // Publish only a complete, hash-verified copy. A failed transfer never deletes its source.
     let stage = next_stage_dir(dst)?;
     let tmp = stage.join("item");
     let mut copied: Vec<CopiedRecord> = Vec::new();
+    let mut published = Vec::new();
     let result = copy_recorded(src, &tmp, progress, &mut Some(&mut copied)).and_then(|_| {
         for rec in &copied {
             if progress.is_cancelled() {
@@ -910,6 +983,19 @@ pub fn move_new(src: &Path, dst: &Path, progress: &TransferProgress) -> Result<(
                     "Origem alterada durante a cópia: {}",
                     rec.src.display()
                 ));
+            }
+            let path = if rec.dst == tmp {
+                dst.to_owned()
+            } else {
+                dst.join(rec.dst.strip_prefix(&tmp).map_err(|e| e.to_string())?)
+            };
+            published.push((
+                path,
+                SourceStamp::from(&fs::symlink_metadata(&rec.dst).map_err(|e| e.to_string())?),
+            ));
+            if rec.stamp.dir {
+                sync_directory(&rec.dst)
+                    .map_err(|e| format!("Falha ao sincronizar pasta temporária: {e}"))?;
             }
             if let Some(expected_hash) = rec.content_hash {
                 verify_file_integrity(&rec.dst, rec.stamp.bytes, expected_hash, progress)?;
@@ -930,11 +1016,43 @@ pub fn move_new(src: &Path, dst: &Path, progress: &TransferProgress) -> Result<(
         }
         rename_new(&tmp, dst).map_err(|e| e.to_string())
     });
-    cleanup_stage(&stage);
-    result?;
+    finish_stage(&stage, result)?;
+    let parent = dst
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    sync_parent(parent).map_err(|e| {
+        format!(
+            "Destino publicado em {}, sincronização falhou. Origem preservada: {e}",
+            dst.display()
+        )
+    })?;
+    for (path, stamp) in published {
+        if !stamp.matches(&path) {
+            return Err(format!(
+                "Destino publicado e depois alterado em {}. Origem preservada",
+                path.display()
+            ));
+        }
+    }
+    remove_copied_sources(copied).map_err(|e| {
+        format!(
+            "Destino publicado em {}. Limpeza da origem incompleta: {e}",
+            dst.display()
+        )
+    })
+}
+
+fn remove_copied_sources(copied: Vec<CopiedRecord>) -> Result<(), String> {
     // Never recursively erase a tree that may have gained new files during transfer.
     for rec in copied {
         let removal = if rec.stamp.dir {
+            // Removing children changes directory size and timestamps.
+            if !fs::symlink_metadata(&rec.src)
+                .is_ok_and(|m| m.is_dir() && m.dev() == rec.stamp.dev && m.ino() == rec.stamp.ino)
+            {
+                return Err(format!("Pasta substituída: {}", rec.src.display()));
+            }
             fs::remove_dir(&rec.src)
         } else if rec.stamp.matches(&rec.src) {
             fs::remove_file(&rec.src)
@@ -1131,7 +1249,7 @@ pub fn execute_undo_op(op: UndoOp) -> UndoOutcome {
         UndoOp::Trash(names) => {
             let mut undone = 0usize;
             for (idx, name) in names.iter().enumerate() {
-                if let Err(e) = restore_one_from_trash(name) {
+                if let Err(e) = restore_one_from_trash(name, true) {
                     return UndoOutcome {
                         undone,
                         remaining: Some(UndoOp::Trash(names[idx..].to_vec())),
@@ -1209,8 +1327,14 @@ fn copy_file_streaming(src: &Path, dst: &Path, prog: &TransferProgress) -> Resul
         .unwrap_or_default();
     prog.set_current(&fname);
 
-    let mut reader =
-        fs::File::open(src).map_err(|e| format!("Erro ao abrir {}: {e}", src.display()))?;
+    let mut reader = fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(src)
+        .map_err(|e| format!("Erro ao abrir {}: {e}", src.display()))?;
+    if !reader.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("Origem deixou de ser um arquivo regular".into());
+    }
     let mut writer =
         fs::File::create_new(dst).map_err(|e| format!("Erro ao criar {}: {e}", dst.display()))?;
 
@@ -1225,8 +1349,7 @@ fn copy_file_streaming(src: &Path, dst: &Path, prog: &TransferProgress) -> Resul
     let mut hash = FNV1A_OFFSET_BASIS;
     loop {
         if prog.is_cancelled() {
-            drop(writer);
-            let _ = fs::remove_file(dst);
+            // The caller owns the entire staging tree and reports cleanup errors.
             return Err("Operação cancelada".into());
         }
         let n = reader
@@ -1267,8 +1390,7 @@ fn copy_recursive_streaming(src: &Path, dst: &Path, prog: &TransferProgress) -> 
         }
         rename_new(&tmp, dst).map_err(|e| format!("Erro ao finalizar {}: {e}", dst.display()))
     });
-    cleanup_stage(&stage);
-    result
+    finish_stage(&stage, result)
 }
 fn copy_recorded(
     src: &Path,
@@ -1636,14 +1758,13 @@ pub fn format_eta(secs: f64) -> String {
 pub fn delete_permanently(paths: &[PathBuf]) -> Result<usize, String> {
     let mut count = 0;
     for p in paths {
-        let lmeta = fs::symlink_metadata(p)
-            .map_err(|e| format!("Erro ao acessar {}: {e}", p.display()))?;
+        let lmeta =
+            fs::symlink_metadata(p).map_err(|e| format!("Erro ao acessar {}: {e}", p.display()))?;
         if lmeta.is_dir() && !lmeta.file_type().is_symlink() {
             fs::remove_dir_all(p)
                 .map_err(|e| format!("Erro ao excluir pasta {}: {e}", p.display()))?;
         } else {
-            fs::remove_file(p)
-                .map_err(|e| format!("Erro ao excluir {}: {e}", p.display()))?;
+            fs::remove_file(p).map_err(|e| format!("Erro ao excluir {}: {e}", p.display()))?;
         }
         count += 1;
     }
@@ -1729,9 +1850,8 @@ pub fn move_to_trash_tracked(paths: &[PathBuf]) -> Result<Vec<String>, PartialEr
 
         let mut trash_name = base_name.clone();
         let mut idx = 2u32;
-        while files_dir.join(&trash_name).exists()
-            || fs::symlink_metadata(files_dir.join(&trash_name)).is_ok()
-            || info_dir.join(format!("{trash_name}.trashinfo")).exists()
+        while fs::symlink_metadata(files_dir.join(&trash_name)).is_ok()
+            || fs::symlink_metadata(info_dir.join(format!("{trash_name}.trashinfo"))).is_ok()
         {
             let p = Path::new(&base_name);
             let stem = p
@@ -1748,15 +1868,29 @@ pub fn move_to_trash_tracked(paths: &[PathBuf]) -> Result<Vec<String>, PartialEr
 
         let info_path = info_dir.join(format!("{trash_name}.trashinfo"));
         let dst_file = files_dir.join(&trash_name);
-        let encoded = url_encode_path(&src.to_string_lossy());
+        let absolute = std::path::absolute(src)
+            .map_err(|e| PartialError::new(trashed.clone(), e.to_string()))?;
+        let encoded = encode_path_bytes(absolute.as_os_str().as_bytes());
         let info_body = format!("[Trash Info]\nPath={encoded}\nDeletionDate={now_iso}\n");
-        if let Err(e) = fs::File::create_new(&info_path)
-            .and_then(|mut f| f.write_all(info_body.as_bytes()))
+        let mut info = match fs::File::create_new(&info_path) {
+            Ok(file) => file,
+            Err(e) => {
+                return Err(PartialError::new(
+                    trashed,
+                    format!("Erro ao criar metadado da lixeira: {e}"),
+                ));
+            }
+        };
+        if let Err(e) = info
+            .write_all(info_body.as_bytes())
+            .and_then(|_| info.sync_all())
+            .and_then(|_| sync_directory(&info_dir))
         {
-            return Err(PartialError::new(
-                trashed,
-                format!("Erro ao gravar metadado da lixeira: {e}"),
-            ));
+            let mut message = format!("Erro ao gravar metadado da lixeira: {e}");
+            if let Err(cleanup) = fs::remove_file(&info_path) {
+                message.push_str(&format!("; erro ao limpar metadados: {cleanup}"));
+            }
+            return Err(PartialError::new(trashed, message));
         }
 
         let progress = TransferProgress::new("Lixeira", true);
@@ -1764,7 +1898,12 @@ pub fn move_to_trash_tracked(paths: &[PathBuf]) -> Result<Vec<String>, PartialEr
             if fs::symlink_metadata(&dst_file)
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {
-                let _ = fs::remove_file(&info_path);
+                if let Err(cleanup) = fs::remove_file(&info_path) {
+                    return Err(PartialError::new(
+                        trashed,
+                        format!("{e}. Falha ao limpar metadados: {cleanup}"),
+                    ));
+                }
             }
             return Err(PartialError::new(trashed, e));
         }
@@ -1791,7 +1930,7 @@ pub fn list_trash_entries() -> Vec<TrashEntry> {
         if let Ok(raw) = fs::read_to_string(&info_path) {
             for line in raw.lines() {
                 if let Some(p) = line.strip_prefix("Path=") {
-                    original_path = PathBuf::from(url_decode(p.trim()));
+                    original_path = decode_path(p.trim());
                 } else if let Some(d) = line.strip_prefix("DeletionDate=") {
                     deleted_raw = d.trim().to_string();
                 }
@@ -1805,9 +1944,7 @@ pub fn list_trash_entries() -> Vec<TrashEntry> {
 
         let meta = fs::symlink_metadata(&file_path).ok();
         let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-        let is_symlink = meta
-            .as_ref()
-            .is_some_and(|m| m.file_type().is_symlink());
+        let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
         let mode = meta.as_ref().map(|m| m.permissions().mode()).unwrap_or(0);
         let size = if is_dir {
             0
@@ -1833,7 +1970,7 @@ pub fn list_trash_entries() -> Vec<TrashEntry> {
     entries
 }
 
-fn restore_one_from_trash(name: &str) -> Result<(), String> {
+fn restore_one_from_trash(name: &str, exact: bool) -> Result<(), String> {
     let files_dir = trash_root().join("files");
     let info_dir = trash_root().join("info");
     let src = files_dir.join(name);
@@ -1842,9 +1979,9 @@ fn restore_one_from_trash(name: &str) -> Result<(), String> {
     if let Ok(raw) = fs::read_to_string(&info) {
         for line in raw.lines() {
             if let Some(p) = line.strip_prefix("Path=") {
-                let dec = url_decode(p.trim());
-                if dec.starts_with('/') {
-                    orig = PathBuf::from(dec);
+                let dec = decode_path(p.trim());
+                if dec.is_absolute() {
+                    orig = dec;
                 }
             }
         }
@@ -1858,7 +1995,13 @@ fn restore_one_from_trash(name: &str) -> Result<(), String> {
             .file_name()
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| name.to_string());
-        let dst = unique_dest_path(parent, &fname, "restaurado");
+        let dst = if exact
+            || fs::symlink_metadata(&orig).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        {
+            orig.clone()
+        } else {
+            unique_dest_path(parent, &fname, "restaurado")
+        };
         move_new(&src, &dst, &TransferProgress::new("Restaurar", true))?;
         fs::remove_file(&info)
             .map_err(|e| format!("Restaurado, mas falhou ao limpar metadados: {e}"))?;
@@ -1871,7 +2014,7 @@ fn restore_one_from_trash(name: &str) -> Result<(), String> {
 pub fn restore_from_trash(trash_names: &[String]) -> Result<usize, String> {
     let mut count = 0;
     for name in trash_names {
-        restore_one_from_trash(name)?;
+        restore_one_from_trash(name, false)?;
         count += 1;
     }
     Ok(count)
@@ -2184,7 +2327,7 @@ pub fn copy_uris_to_clipboard(paths: &[PathBuf]) {
 // RECURSIVE SEARCH & SPACEBAR QUICK LOOK PREVIEW
 // =============================================================================
 
-#[path="search.rs"]
+#[path = "search.rs"]
 mod search;
 pub use search::search_recursive_dir;
 
@@ -2345,10 +2488,12 @@ pub fn build_quick_look(path: &Path) -> Option<QuickLookPreview> {
 // =============================================================================
 
 fn url_encode_path(s: &str) -> String {
+    encode_path_bytes(s.as_bytes())
+}
+fn encode_path_bytes(s: &[u8]) -> String {
     let mut out = String::with_capacity(s.len());
-    for &b in s.as_bytes() {
-        let safe = b.is_ascii_alphanumeric()
-            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+    for &b in s {
+        let safe = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
         if safe {
             out.push(b as char);
         } else {
@@ -2359,6 +2504,12 @@ fn url_encode_path(s: &str) -> String {
 }
 
 fn url_decode(s: &str) -> String {
+    String::from_utf8_lossy(&decode_bytes(s)).into_owned()
+}
+fn decode_path(s: &str) -> PathBuf {
+    std::ffi::OsString::from_vec(decode_bytes(s)).into()
+}
+fn decode_bytes(s: &str) -> Vec<u8> {
     let bytes = s.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -2373,7 +2524,7 @@ fn url_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -2447,7 +2598,6 @@ fn parse_iso_utc_approx(raw: &str) -> i64 {
     tm.tm_sec = s;
     unsafe { libc::timegm(&mut tm) as i64 }
 }
-
 
 // =============================================================================
 // POWER ACTIONS (WINE, DEB/RPM, ARCH PKG, ISO, CHMOD +X, OPEN WITH, PROPS)
@@ -2551,8 +2701,14 @@ pub fn run_executable_direct(path: &Path) -> Result<(), String> {
 fn spawn_terminal_shell_cmd(dir: &Path, shell_cmd: &str) -> Result<(), String> {
     let dir_str = dir.to_string_lossy().into_owned();
     let candidates: &[(&str, Vec<&str>)] = &[
-        ("kitty", vec!["--directory", &dir_str, "-e", "sh", "-c", shell_cmd]),
-        ("alacritty", vec!["--working-directory", &dir_str, "-e", "sh", "-c", shell_cmd]),
+        (
+            "kitty",
+            vec!["--directory", &dir_str, "-e", "sh", "-c", shell_cmd],
+        ),
+        (
+            "alacritty",
+            vec!["--working-directory", &dir_str, "-e", "sh", "-c", shell_cmd],
+        ),
         ("foot", vec!["-D", &dir_str, "sh", "-c", shell_cmd]),
         ("ghostty", vec!["-e", "sh", "-c", shell_cmd]),
         ("xterm", vec!["-e", "sh", "-c", shell_cmd]),
@@ -3126,6 +3282,100 @@ mod tests {
 mod transfer_regressions {
     use super::*;
 
+    fn sandbox(tag: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("tana-test-{tag}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn unsupported_exclusive_rename_never_authorizes_overwrite() {
+        let root = sandbox("unsupported");
+        let dst = root.join("dst");
+        for code in [libc::EINVAL, libc::ENOSYS, libc::EOPNOTSUPP] {
+            let classify = || rename_failure(std::io::Error::from_raw_os_error(code), &dst);
+            assert_ne!(classify().kind(), std::io::ErrorKind::AlreadyExists);
+            std::os::unix::fs::symlink("missing", &dst).unwrap();
+            assert_eq!(classify().kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(fs::read_link(&dst).unwrap(), Path::new("missing"));
+            fs::remove_file(&dst).unwrap();
+        }
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[test]
+    fn failed_destination_sync_keeps_both_copies() {
+        let root = sandbox("sync");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::write(&src, "dados").unwrap();
+        let err = move_across_volumes(&src, &dst, &TransferProgress::new("test", true), |parent| {
+            assert_eq!(parent, root);
+            assert_eq!(fs::read(&dst).unwrap(), b"dados");
+            Err(std::io::Error::from_raw_os_error(libc::EIO))
+        })
+        .unwrap_err();
+        assert!(err.contains("Destino publicado"));
+        assert_eq!(fs::read(&src).unwrap(), b"dados");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 2);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn changed_destination_preserves_source() {
+        let root = sandbox("changed-dst");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::write(&src, "original").unwrap();
+        let err = move_across_volumes(&src, &dst, &TransferProgress::new("test", true), |_| {
+            fs::write(&dst, "outro")
+        })
+        .unwrap_err();
+        assert!(err.contains("Origem preservada"));
+        assert_eq!(fs::read(&src).unwrap(), b"original");
+        assert_eq!(fs::read(&dst).unwrap(), b"outro");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn replacement_directory_survives_post_publish_cleanup() {
+        let root = sandbox("changed");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir(&src).unwrap();
+        let err = move_across_volumes(&src, &dst, &TransferProgress::new("test", true), |_| {
+            fs::rename(&src, root.join("old"))?;
+            fs::create_dir(&src)
+        })
+        .unwrap_err();
+        assert!(err.contains("Pasta substituída"));
+        assert!(src.is_dir() && dst.is_dir());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn fifo_and_read_only_staging_are_cleaned() {
+        let root = sandbox("fifo");
+        let src = root.join("pipe");
+        let dst = root.join("dst");
+        assert!(Command::new("mkfifo").arg(&src).status().unwrap().success());
+        let progress = TransferProgress::new("test", true);
+        assert!(
+            copy_recursive_streaming(&src, &dst, &progress)
+                .unwrap_err()
+                .contains("especial")
+        );
+        let stage = next_stage_dir(&dst).unwrap();
+        let nested = stage.join("nested");
+        fs::create_dir(&nested).unwrap();
+        fs::write(nested.join("item"), "a").unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o555)).unwrap();
+        let err = finish_stage(&stage, Err("cancelada".into())).unwrap_err();
+        assert_eq!(err, "cancelada");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn no_clobber_and_no_partial_sizes() {
         let root = std::env::temp_dir().join(format!("tana-guard-{}", std::process::id()));
@@ -3145,7 +3395,11 @@ mod transfer_regressions {
     #[test]
     fn cancelled_search_yields_no_rows() {
         let stop = AtomicBool::new(true);
-        assert!(search_recursive_dir(Path::new("."), "src", true, |_|{}, &stop).0.is_empty());
+        assert!(
+            search_recursive_dir(Path::new("."), "src", true, |_| {}, &stop)
+                .0
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3171,8 +3425,14 @@ mod transfer_regressions {
         let fixed_sec: libc::time_t = 1_704_067_200;
         let c_src = std::ffi::CString::new(src.to_string_lossy().as_bytes()).unwrap();
         let times = [
-            libc::timespec { tv_sec: fixed_sec, tv_nsec: 0 },
-            libc::timespec { tv_sec: fixed_sec, tv_nsec: 0 },
+            libc::timespec {
+                tv_sec: fixed_sec,
+                tv_nsec: 0,
+            },
+            libc::timespec {
+                tv_sec: fixed_sec,
+                tv_nsec: 0,
+            },
         ];
         unsafe {
             libc::utimensat(libc::AT_FDCWD, c_src.as_ptr(), times.as_ptr(), 0);
@@ -3189,4 +3449,15 @@ mod transfer_regressions {
 
         fs::remove_dir_all(root).unwrap();
     }
+}
+
+#[test]
+fn large_directory_sorted() {
+    let root=std::env::temp_dir().join(format!("tana-large-{}",std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    for i in (0..10000).rev() { std::fs::File::create(root.join(format!("{i:05}"))).unwrap(); }
+    let entries=read_dir_entries(&root,false,SortColumn::Name,false,true,&HashMap::new()).unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert_eq!(entries.len(),10000);
+    assert!(entries.windows(2).all(|w| w[0].name<w[1].name));
 }
