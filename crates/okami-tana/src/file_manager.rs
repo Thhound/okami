@@ -13,9 +13,15 @@ use std::{
 };
 struct Files(Arc<Mutex<Instant>>);
 impl Files {
-    fn dispatch(&self, uris: Vec<String>, select: bool, startup_id: &str) -> fdo::Result<()> {
+    fn dispatch(
+        &self,
+        uris: Vec<String>,
+        select: bool,
+        inspect: bool,
+        startup_id: &str,
+    ) -> fdo::Result<()> {
         let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let result = show(uris, select, startup_id);
+        let result = show(uris, select, inspect, startup_id);
         *last = Instant::now();
         result
     }
@@ -27,7 +33,7 @@ fn apply_startup_token(cmd: &mut Command, startup_id: &str) {
         cmd.env("DESKTOP_STARTUP_ID", token);
     }
 }
-fn show(uris: Vec<String>, select: bool, startup_id: &str) -> fdo::Result<()> {
+fn show(uris: Vec<String>, select: bool, inspect: bool, startup_id: &str) -> fdo::Result<()> {
     let mut groups = std::collections::BTreeMap::<PathBuf, Vec<PathBuf>>::new();
     for uri in uris {
         let p =
@@ -47,6 +53,9 @@ fn show(uris: Vec<String>, select: bool, startup_id: &str) -> fdo::Result<()> {
         let mut cmd = Command::new(exe);
         cmd.arg("tana");
         cmd.arg(dir);
+        if inspect {
+            cmd.arg("--inspect");
+        }
         if select {
             cmd.arg("--select").args(items);
         }
@@ -58,15 +67,13 @@ fn show(uris: Vec<String>, select: bool, startup_id: &str) -> fdo::Result<()> {
 #[zbus::interface(name = "org.freedesktop.FileManager1")]
 impl Files {
     fn show_items(&self, uris: Vec<String>, startup_id: String) -> fdo::Result<()> {
-        self.dispatch(uris, true, &startup_id)
+        self.dispatch(uris, true, false, &startup_id)
     }
     fn show_folders(&self, uris: Vec<String>, startup_id: String) -> fdo::Result<()> {
-        self.dispatch(uris, false, &startup_id)
+        self.dispatch(uris, false, false, &startup_id)
     }
-    fn show_item_properties(&self, _uris: Vec<String>, _startup_id: String) -> fdo::Result<()> {
-        Err(fdo::Error::NotSupported(
-            "Propriedades indisponíveis".into(),
-        ))
+    fn show_item_properties(&self, uris: Vec<String>, startup_id: String) -> fdo::Result<()> {
+        self.dispatch(uris, true, true, &startup_id)
     }
 }
 pub fn serve() -> zbus::Result<()> {

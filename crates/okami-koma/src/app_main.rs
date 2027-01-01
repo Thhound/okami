@@ -186,7 +186,7 @@ impl KomaView {
                         if c_bg.load(Ordering::SeqCst) {
                             return None;
                         }
-                        let mut guard = r.lock().unwrap();
+                        let mut guard = r.lock().unwrap_or_else(|e| e.into_inner());
                         Some(guard.sample())
                     })
                     .await;

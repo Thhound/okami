@@ -6,6 +6,7 @@ pub mod celular;
 pub mod hypr;
 pub mod instance;
 pub mod lua_config;
+pub mod text_edit;
 pub mod wm;
 
 pub use okami_theme::{AppId, ThemePolarity, ThemeRegistry, ThemeSpec, builtin_themes};

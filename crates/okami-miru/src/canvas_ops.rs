@@ -392,13 +392,9 @@ pub fn apply_as_wallpaper(path: &Path) -> Result<String, String> {
     );
     fs::write(&hp_conf, conf).map_err(|e| format!("Erro ao gravar hyprpaper.conf: {e}"))?;
 
-    let ipc = Command::new("hyprctl")
-        .args(["hyprpaper", "wallpaper", &format!(",{p_str},cover")])
-        .output();
-    let ok = ipc
-        .as_ref()
-        .map(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("error"))
-        .unwrap_or(false);
+    let ok = okami_core::wm::default_backend()
+        .set_wallpaper(path)
+        .is_ok();
     if !ok {
         let _ = Command::new("pkill").args(["-x", "hyprpaper"]).output();
         let _ = Command::new("hyprpaper")

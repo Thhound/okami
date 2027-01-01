@@ -86,3 +86,9 @@ O executável multicall podia aparecer com o nome genérico ao receber o aplicat
 - Decisão e alteração — Em `crates/okami-mado/src/apps.rs`, adicionado `DesktopWatcher` via `libc::inotify_init1`, cache em memória `DESKTOP_CACHE` e `launch_app_with_token`.
 - Validação e limites — 11 testes unitários do `okami-mado` passaram (incluindo `inotify_desktop_watcher_detects_new_entry`) e `test-mado-session.sh` passou em 5 ciclos reais.
 - Reversão — Restaurar `okami` do backup `okami-before-riot-jIL8buMy`.
+
+## 01/01/2027 · Auditoria geral (Etapa 8) · instalada
+
+- Contexto e motivo — Eliminar `path.parent().unwrap()` na busca de arquivos e migrar `Logout`/`resize` de `hyprctl` direto para `WmBackend`.
+- Decisão e alteração — Em `crates/okami-mado/src/app_main.rs`, `parent()` usa fallback `"/"`, e `Logout`/`resize` chamam `okami_core::wm::default_backend()`.
+- Validação e limites — Suíte completa do workspace aprovada.

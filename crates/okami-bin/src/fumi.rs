@@ -54,11 +54,10 @@ fn context() -> String {
         .map(|a| a[1].clone());
     custom
         .or_else(|| {
-            let output = Command::new("hyprctl")
-                .args(["-j", "activewindow"])
-                .output()
+            let raw = okami_core::wm::default_backend()
+                .query_json("activewindow")
                 .ok()?;
-            let data: serde_json::Value = serde_json::from_slice(&output.stdout).ok()?;
+            let data: serde_json::Value = serde_json::from_str(&raw).ok()?;
             Some(format!(
                 "{} · {}",
                 data["class"].as_str()?,

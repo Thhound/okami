@@ -11292,8 +11292,11 @@ pub(crate) fn run() {
                     cx.activate(true);
                     cx.new(|cx| {
                         let mut view=TanaView::new(start_dir, start_devices, config, window, cx);
+                        if args.iter().any(|a| a == "--inspect") {
+                            view.preview_mode = true;
+                        }
                         if let Some(i)=args.iter().position(|a|a=="--select"){
-                            view.panes[0].selected.extend(args[i+1..].iter().map(PathBuf::from));
+                            view.panes[0].selected.extend(args[i+1..].iter().take_while(|a| !a.starts_with("--")).map(PathBuf::from));
                         }
                         view
                     })

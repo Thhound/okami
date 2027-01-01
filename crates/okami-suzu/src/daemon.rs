@@ -417,7 +417,7 @@ impl NotificationServer {
 
         let otp_code = extract_otp_code(&clean_summary, &clean_body);
 
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
 
         // Support synchronous replacement tag (e.g. brightness/network/volume notifications)
         let effective_replace = if replaces_id > 0 {
@@ -523,7 +523,7 @@ impl NotificationServer {
     }
 
     fn close_notification(&self, id: u32) {
-        let mut st = self.shared.state.lock().unwrap();
+        let mut st = self.shared.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut removed_icon = None;
         if let Some(pos) = st.toasts.iter().position(|n| n.id == id) {
             removed_icon = st.toasts.remove(pos).icon_path;
@@ -560,7 +560,7 @@ impl NotificationServer {
 }
 
 fn handle_command(shared: &Arc<SharedDaemon>, cmd: ClientCommand, stream: &UnixStream) -> Option<CliResponse> {
-    let mut st = shared.state.lock().unwrap();
+    let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
     match cmd {
         ClientCommand::Subscribe => {
             if let Ok(mut clone) = stream.try_clone() {
@@ -782,7 +782,7 @@ fn run_socket_server(shared: Arc<SharedDaemon>) {
                     continue;
                 };
                 if matches!(cmd, ClientCommand::Subscribe) {
-                    subscribed_epoch = Some(shared.state.lock().unwrap().ui_epoch);
+                    subscribed_epoch = Some(shared.state.lock().unwrap_or_else(|e| e.into_inner()).ui_epoch);
                     is_persistent = true;
                 } else if matches!(cmd, ClientCommand::SubscribeStatus) {
                     is_persistent = true;
@@ -800,7 +800,7 @@ fn run_socket_server(shared: Arc<SharedDaemon>) {
             }
 
             if let Some(epoch) = subscribed_epoch {
-                let mut st = shared.state.lock().unwrap();
+                let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
                 // A retired window can disconnect after a new one was requested.
                 if epoch != st.ui_epoch { return; }
                 // Prune dead UI sockets; if none left, ensure center_open & timers_paused reset cleanly
@@ -820,7 +820,7 @@ fn run_socket_server(shared: Arc<SharedDaemon>) {
 fn run_timer_thread(shared: Arc<SharedDaemon>) {
     const TICK_MS: u64 = 100;
     loop {
-        let mut st = shared.state.lock().unwrap();
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         // Zero CPU wakeups when idle!
         while !st.toasts.iter().any(|n| n.timeout_ms > 0)
         {
@@ -831,7 +831,7 @@ fn run_timer_thread(shared: Arc<SharedDaemon>) {
         let tick_started = Instant::now();
         thread::sleep(Duration::from_millis(TICK_MS));
 
-        let mut st = shared.state.lock().unwrap();
+        let mut st = shared.state.lock().unwrap_or_else(|e| e.into_inner());
         if st.toasts.is_empty() {
             continue;
         }
@@ -1044,7 +1044,7 @@ mod tests {
         );
         assert_eq!(id1, id2);
         {
-            let st = iface.shared.state.lock().unwrap();
+            let st = iface.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(st.toasts.len(), 1);
             assert_eq!(st.toasts[0].id, id1);
             assert_eq!(st.toasts[0].summary, "Faixa 2");
@@ -1052,7 +1052,7 @@ mod tests {
 
         iface.close_notification(id1);
         {
-            let st = iface.shared.state.lock().unwrap();
+            let st = iface.shared.state.lock().unwrap_or_else(|e| e.into_inner());
             assert!(st.toasts.is_empty());
         }
         match dbus_rx.try_recv().expect("NotificationClosed signal") {

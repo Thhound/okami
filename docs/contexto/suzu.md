@@ -89,3 +89,9 @@ A lista flexível do centro permitia comprimir cada aviso e recortava o texto co
 - Decisão e alteração — Adicionado teste `replaces_id_updates_in_place_and_close_emits_signal` em `crates/okami-suzu/src/daemon.rs`.
 - Validação e limites — 12 testes unitários do `okami-suzu` passaram na suíte completa do workspace.
 - Reversão — Restaurar `okami` do backup mais recente gerado pelo `integrations/install.sh` e reiniciar `suzu.service`.
+
+## 01/01/2027 · Auditoria geral (Etapa 8) · instalada
+
+- Contexto e motivo — Eliminar `state.lock().unwrap()` no daemon residente para impedir panic em caso de mutex poisoned.
+- Decisão e alteração — Substituídos todos os `.lock().unwrap()` em `crates/okami-suzu/src/daemon.rs` por `.lock().unwrap_or_else(|e| e.into_inner())`.
+- Validação e limites — Suíte completa do workspace aprovada e `suzu.service` reiniciado e ativo.

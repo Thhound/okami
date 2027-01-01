@@ -804,7 +804,9 @@ pub fn run() {
         };
 
         let p = payload.clone();
-        let rx = rx_slot.lock().unwrap().take().unwrap();
+        let Some(rx) = rx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
         cx.open_window(opts, move |window, cx| {
             window.set_window_title("hibiki");
             cx.new(|cx| HibikiView::new(p, rx, window, cx))

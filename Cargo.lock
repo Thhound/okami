@@ -3573,6 +3573,7 @@ dependencies = [
  "mlua",
  "okami-theme",
  "serde",
+ "unicode-segmentation",
 ]
 
 [[package]]

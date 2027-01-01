@@ -103,3 +103,9 @@ O documento previa grade, mas só havia lista e Recentes. Em app_main.rs adicion
 - Decisão e alteração — Em `crates/okami-tana/src/file_manager.rs`, propagação de `startup_id` como `XDG_ACTIVATION_TOKEN` e `DESKTOP_STARTUP_ID` ao abrir o Tana via `FileManager1`. Criado `integrations/tana.desktop` com `InitialPreference=20` e `MimeType=inode/directory;x-directory/normal;`, instalado e indexado por `integrations/install.sh`.
 - Validação e limites — 34 testes unitários do `okami-tana` passaram (incluindo `file_manager::idle_renewal`). O portal `org.freedesktop.impl.portal.FileChooser` continua sob responsabilidade do `xdg-desktop-portal-gtk`.
 - Reversão — Restaurar `okami` e `tana.desktop` do backup mais recente gerado pelo `integrations/install.sh`.
+
+## 01/01/2027 · Auditoria geral (Etapa 8) · instalada
+
+- Contexto e motivo — Atender `ShowItemProperties` em `org.freedesktop.FileManager1` e migrar `set_wallpaper` para `WmBackend`.
+- Decisão e alteração — Em `crates/okami-tana/src/file_manager.rs` e `app_main.rs`, `ShowItemProperties` abre o Tana com `--inspect` (ativando `preview_mode`) + `--select`. Em `fs_ops.rs`, `apply_wallpaper` usa `okami_core::wm::default_backend().set_wallpaper(path)`.
+- Validação e limites — Suíte completa do workspace aprovada (incluindo `file_manager::idle_renewal`).

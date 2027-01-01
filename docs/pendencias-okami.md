@@ -88,3 +88,12 @@ Quinta etapa Neon instalada e conferida (Suzu, Obi e Cho). Passaram 47 testes un
 Sexta etapa Neon instalada e conferida (Suzu, Mado, Miru, Obi e Cho). A suíte completa do workspace passou com 173 testes unitários aprovados; suzu.service voltou ativo. Backup imediatamente anterior em okami-before-riot-wPktbAjI.
 
 Sétima etapa Neon (escopo maior + integrações reais) instalada e validada: 175 testes unitários do workspace, Suzu flood 1.000 notificações, Suzu eventos, Suzu D-Bus NotificationClosed real (6,7 MiB PSS), Mado 5 ciclos, Hibiki 20 eventos via IPC/flock em Wayland real, e medição em repouso (Obi 21,3 MiB PSS / 0,00% CPU; Suzu 7,7 MiB PSS / 0,00% CPU). Backup em okami-before-riot-jIL8buMy.
+
+## Auditoria geral · Etapa 8 · 01/01/2027
+
+Decisões técnicas a partir do brief de auditoria geral pós-`1568be2`:
+- **Eliminação de `.unwrap()` em produção:** substituídos `lock().unwrap()` por recuperação graciosa (`unwrap_or_else(|e| e.into_inner())`) em Suzu (`daemon.rs`), Koma (`app_main.rs`) e Hibiki (`app_main.rs`), e `path.parent().unwrap()` no Mado (`app_main.rs`). Verificado que `keyboard.rs:346` pertencia apenas a `#[test]`.
+- **Expansão do `WmBackend` (`okami-core/src/wm.rs`):** adicionados `exit_session()` e `set_wallpaper(path)`; migrados `activewindow` do Fumi, `Logout`/`resize` do Mado e `set_wallpaper` do Tana e Miru. A refatoração monolítica dos arquivos de 3k–11k linhas e a consolidação `okami-shell` foram mantidas para etapas graduais dedicadas, evitando risco desnecessário de regressão nesta revisão.
+- **`ShowItemProperties` no Tana:** implementado em `org.freedesktop.FileManager1` abrindo o Tana na pasta do item com `--inspect` + `--select` (ativando `preview_mode`).
+- **Base compartilhada `okami-core::text_edit`:** criadas primitivas puras de edição por grafemas Unicode (NFD/ZWJ) com testes unitários para unificação progressiva entre Fumi, Mado e Tana.
+- **Verificação do Miru `wl-copy`:** confirmado que `copy_png_to_clipboard` já usa `try_wait()` com deadline limitado, sem travar a thread GPUI.

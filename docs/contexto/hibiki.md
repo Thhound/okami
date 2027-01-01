@@ -55,3 +55,9 @@ O executável multicall podia aparecer com o nome genérico ao receber o aplicat
 
 - Contexto e motivo — Validar o coalescimento por IPC/`flock` em sessão Wayland real com 20 eventos rápidos consecutivos.
 - Validação e limites — Ensaio isolado com 20 invocações rápidas de `hibiki --show-vol` confirmou 1 única instância ativa, encerramento automático após o timeout e remoção limpa de `okami-hibiki.sock`.
+
+## 01/01/2027 · Auditoria geral (Etapa 8) · instalada
+
+- Contexto e motivo — Eliminar `.unwrap()` duplo na entrega do canal IPC em `crates/okami-hibiki/src/app_main.rs`.
+- Decisão e alteração — Substituído por `let Some(rx) = rx_slot.lock().unwrap_or_else(|e| e.into_inner()).take() else { return; };`.
+- Validação e limites — Suíte completa do workspace aprovada.

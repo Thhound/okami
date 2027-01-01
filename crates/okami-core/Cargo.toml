@@ -9,3 +9,4 @@ libc.workspace = true
 mlua.workspace = true
 okami-theme.workspace = true
 serde.workspace = true
+unicode-segmentation = "1"

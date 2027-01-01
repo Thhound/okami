@@ -103,7 +103,9 @@ impl PowerAction {
                 let _ = spawn_detached("systemctl", &["suspend"]);
             }
             Self::Logout => {
-                let _ = spawn_detached("hyprctl", &["eval", "hl.dispatch(hl.dsp.exit())"]);
+                std::thread::spawn(|| {
+                    let _ = okami_core::wm::default_backend().exit_session();
+                });
             }
             Self::Reboot => {
                 let _ = spawn_detached("systemctl", &["reboot"]);
@@ -312,7 +314,11 @@ impl MadoView {
                     let name=path.file_name().unwrap_or_default().to_string_lossy();
                     let full=path.display().to_string();
                     view.filtered_indices.push(view.all_apps.len());
-                    view.all_apps.push(AppEntry{id:format!("path:{full}"),name:format!("{name}  ·  {}",path.parent().unwrap().display()),generic:String::new(),comment:String::new(),exec:String::new(),working_dir:None,terminal:false,category:AppCategory::Sistema,icon:if dir{"DIR"}else{"ARQ"},keywords:String::new()});
+                    let parent_txt = path
+                        .parent()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "/".into());
+                    view.all_apps.push(AppEntry{id:format!("path:{full}"),name:format!("{name}  ·  {parent_txt}"),generic:String::new(),comment:String::new(),exec:String::new(),working_dir:None,terminal:false,category:AppCategory::Sistema,icon:if dir{"DIR"}else{"ARQ"},keywords:String::new()});
                 }
                 cx.notify();
             });
@@ -405,7 +411,9 @@ impl MadoView {
         let lua = format!(
             "hl.dispatch(hl.dsp.window.resize({{ exact = true, x = {w_int}, y = {h_int}, window = \"pid:{pid}\" }}))"
         );
-        let _ = spawn_detached("hyprctl", &["eval", &lua]);
+        std::thread::spawn(move || {
+            let _ = okami_core::wm::default_backend().eval_config(&lua);
+        });
     }
 
     fn launch_by_id(&mut self, app_id: &str, window: &mut Window) {

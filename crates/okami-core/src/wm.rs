@@ -1,6 +1,6 @@
 //! Abstração de compositor (`WmBackend`) para desacoplar os aplicativos Okami do Hyprland.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub trait WmBackend: Send + Sync {
@@ -8,6 +8,8 @@ pub trait WmBackend: Send + Sync {
     fn event_socket_path(&self) -> Option<PathBuf>;
     fn eval_config(&self, lua_body: &str) -> Result<(), String>;
     fn reload_config(&self) -> Result<(), String>;
+    fn exit_session(&self) -> Result<(), String>;
+    fn set_wallpaper(&self, path: &Path) -> Result<(), String>;
     fn dispatch(&self, dispatcher: &str, arg: &str) -> Result<(), String>;
     fn query_json(&self, command: &str) -> Result<String, String>;
 }
@@ -51,6 +53,24 @@ impl WmBackend for HyprlandBackend {
             .args(["reload", "config-only"])
             .output()
             .map_err(|e| format!("Falha ao recarregar configuração: {e}"))?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    fn exit_session(&self) -> Result<(), String> {
+        self.eval_config("hl.dispatch(hl.dsp.exit())")
+            .or_else(|_| self.dispatch("exit", ""))
+    }
+
+    fn set_wallpaper(&self, path: &Path) -> Result<(), String> {
+        let p_str = path.to_string_lossy();
+        let out = Command::new("hyprctl")
+            .args(["hyprpaper", "wallpaper", &format!(",{p_str},cover")])
+            .output()
+            .map_err(|e| format!("Falha ao aplicar wallpaper: {e}"))?;
         if out.status.success() {
             Ok(())
         } else {

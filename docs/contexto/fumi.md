@@ -80,3 +80,9 @@ Criei uma nota temporária pelo teclado virtual, movi à lixeira e reabri o mesm
 - Decisão e alteração — Em `crates/okami-bin/src/fumi.rs`, adicionado `last_trashed` restaurado atomicamente via `store()` quando `Ctrl+Z` é acionado logo após `trash()`.
 - Validação e limites — 10 testes unitários do `okami-bin` (Fumi) passaram.
 - Reversão — Restaurar `okami` do backup `okami-before-riot-jIL8buMy`.
+
+## 01/01/2027 · Auditoria geral (Etapa 8) · instalada
+
+- Contexto e motivo — Remover chamada direta `hyprctl -j activewindow` na detecção de contexto da nota.
+- Decisão e alteração — Em `crates/okami-bin/src/fumi.rs`, `context()` passou a usar `okami_core::wm::default_backend().query_json("activewindow")`.
+- Validação e limites — Suíte completa do workspace aprovada.

@@ -77,3 +77,9 @@ Cliquei nos controles de dois fluxos silenciosos temporários do painel Volumes.
 - Decisão e alteração — Em `crates/okami-koma/src/sensors.rs`, reduzido `TCP_PROBE_TIMEOUT` para 250 ms e extraídas `find_hwmon_temp_in` e `find_dedicated_gpu_dir_in`. Em `crates/okami-koma/src/app_main.rs`, adicionada flag `cancelled: Arc<AtomicBool>` acionada no `Drop` do `KomaView` e verificada nos loops de sensores e clima.
 - Validação e limites — 11 testes unitários do `okami-koma` passaram, incluindo árvore `/sys` simulada temporária com sensores ausentes e inválidos, timeout TCP limitado e fallback em `koma.json` corrompido. Confirmação de ações de sessão continua pendente de revisão.
 - Reversão — Restaurar o executável `okami` do backup mais recente gerado pelo `integrations/install.sh`.
+
+## 01/01/2027 · Auditoria geral (Etapa 8) · instalada
+
+- Contexto e motivo — Eliminar `.unwrap()` em produção em `crates/okami-koma/src/app_main.rs` (`r.lock().unwrap()`).
+- Decisão e alteração — Adotada recuperação graciosa `unwrap_or_else(|e| e.into_inner())` no worker de sensores.
+- Validação e limites — Suíte completa do workspace aprovada.

@@ -86,3 +86,9 @@ O seletor slurp, o grim e a área de transferência Wayland em sessão isolada p
 - Decisão e alteração — Em `crates/okami-miru/src/canvas_ops.rs` e `app_main.rs`, implementado e integrado `NeighborCache` com `retain_window`.
 - Validação e limites — 13 testes unitários do `okami-miru` passaram (incluindo `neighbor_cache_retains_only_plus_minus_one_window`).
 - Reversão — Restaurar `okami` do backup `okami-before-riot-jIL8buMy`.
+
+## 01/01/2027 · Auditoria geral (Etapa 8) · instalada
+
+- Contexto e motivo — Migrar `set_wallpaper` de chamada direta `hyprctl` para `WmBackend` e auditar `copy_png_to_clipboard`.
+- Decisão e alteração — Em `crates/okami-miru/src/canvas_ops.rs`, `apply_as_wallpaper` passou a usar `okami_core::wm::default_backend().set_wallpaper(path)`. Confirmado que `wl-copy` já utiliza espera limitada (`try_wait` + deadline).
+- Validação e limites — Suíte completa do workspace aprovada.
