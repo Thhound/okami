@@ -97,3 +97,7 @@ Decisões técnicas a partir do brief de auditoria geral pós-`1568be2`:
 - **`ShowItemProperties` no Tana:** implementado em `org.freedesktop.FileManager1` abrindo o Tana na pasta do item com `--inspect` + `--select` (ativando `preview_mode`).
 - **Base compartilhada `okami-core::text_edit`:** criadas primitivas puras de edição por grafemas Unicode (NFD/ZWJ) com testes unitários para unificação progressiva entre Fumi, Mado e Tana.
 - **Verificação do Miru `wl-copy`:** confirmado que `copy_png_to_clipboard` já usa `try_wait()` com deadline limitado, sem travar a thread GPUI.
+
+## Evolução do Fumi · 01/01/2027
+
+Aplicadas as melhorias do brief `05_fumi_correcoes_ergonomia_e_evolucao.md` (mark com seleção/toggle, Undo agrupado + Redo, pilha `trashed_stack` restaurando `.pin`, busca com destaque e auto-scroll, clique em linhas/checklists, checklists vivos, renomeação `F2`, `Ctrl+D`, estilização Markdown leve e botão explícito `MD` na barra superior para abrir o `.md` atual diretamente — sem ponte automática ao ecossistema). 13 testes unitários do Fumi aprovados.

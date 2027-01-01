@@ -86,3 +86,16 @@ Criei uma nota temporária pelo teclado virtual, movi à lixeira e reabri o mesm
 - Contexto e motivo — Remover chamada direta `hyprctl -j activewindow` na detecção de contexto da nota.
 - Decisão e alteração — Em `crates/okami-bin/src/fumi.rs`, `context()` passou a usar `okami_core::wm::default_backend().query_json("activewindow")`.
 - Validação e limites — Suíte completa do workspace aprovada.
+
+## 01/01/2027 · Ergonomia, edição fluida e ícone MD direto · instalada
+
+- Contexto e motivo — Aplicar o brief `05_fumi_correcoes_ergonomia_e_evolucao.md` mantendo o Fumi leve como overlay de captura rápida, **sem** ponte automática ao ecossistema, mas com botão explícito (`MD`) na barra superior para abrir o `.md` atual diretamente.
+- Decisão e alteração — Em `crates/okami-bin/src/fumi.rs`:
+  - `apply_mark()` agora envolve seleção ativa e faz *toggle* (remove marcadores se já aplicados) em vez de duplicar.
+  - Undo agrupado por rajada de digitação (< 500 ms) + Redo (`Ctrl+Shift+Z` / `Ctrl+Y`).
+  - `trashed_stack` (até 5 notas) restaurando `.pin` e validando `is_char_boundary` no `Ctrl+Z`.
+  - Busca (`Ctrl+F`) encontra primeiro na nota atual destacando a ocorrência e permanece aberta para `Enter` (próxima) / `Esc` (fechar).
+  - Clique na linha (`on_mouse_down`) posiciona o cursor ou alterna checkbox `- [ ] ` ↔ `- [x] `; `ensure_cursor_visible` ajusta o scroll automaticamente.
+  - Checklists vivos (`Enter` continua `- [ ] ` e remove prefixo vazio; `Ctrl+Space` alterna), renomeação (`F2`) com proteção contra colisão e preservação de metadados, `★` nas fixadas na sidebar, carimbo de hora (`Ctrl+D`), estilização Markdown leve (`#`, `>`, `` `code` ``, `- [x]`), remoção do código morto `"c" if ctrl`, e botão `"MD"` na barra superior abrindo o `.md` atual via `xdg-open` após `flush()`.
+- Validação e limites — 13 testes unitários do `okami-bin` (Fumi) passaram com 0 avisos, incluindo `mark_wraps_selection_and_toggles_off_cleanly`, `checklist_enter_and_toggle_work` e `rename_note_files_moves_metadata_and_blocks_collision`.
+- Reversão — Restaurar `okami` do backup mais recente gerado pelo `integrations/install.sh`.

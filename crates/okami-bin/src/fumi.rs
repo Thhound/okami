@@ -104,10 +104,60 @@ const MARKS: [(&str, &str); 4] = [
     ("<mark>", "</mark>"),
     ("<span style=\"color:#db485c\">", "</span>"),
 ];
-fn formatted(body: String) -> gpui::StyledText {
+fn formatted(body: String, p: &UiPalette) -> gpui::StyledText {
     let mut spans = vec![];
+    let trimmed = body.trim_start();
+    if trimmed.starts_with("# ") || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
+        spans.push((
+            0..body.len(),
+            gpui::HighlightStyle {
+                font_weight: Some(FontWeight::BOLD),
+                color: Some(p.accent.into()),
+                ..Default::default()
+            },
+        ));
+        return gpui::StyledText::new(body).with_highlights(spans);
+    }
+    if trimmed.starts_with("> ") {
+        spans.push((
+            0..body.len(),
+            gpui::HighlightStyle {
+                font_style: Some(gpui::FontStyle::Italic),
+                color: Some(p.text_muted.into()),
+                ..Default::default()
+            },
+        ));
+        return gpui::StyledText::new(body).with_highlights(spans);
+    }
+    if trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") {
+        spans.push((
+            0..body.len(),
+            gpui::HighlightStyle {
+                color: Some(p.text_muted.into()),
+                ..Default::default()
+            },
+        ));
+        return gpui::StyledText::new(body).with_highlights(spans);
+    }
     let mut pos = 0;
     while pos < body.len() {
+        if body[pos..].starts_with('`') {
+            let start = pos + 1;
+            if let Some(n) = body[start..].find('`') {
+                if n > 0 {
+                    spans.push((
+                        start..start + n,
+                        gpui::HighlightStyle {
+                            background_color: Some(p.surface.into()),
+                            color: Some(p.accent.into()),
+                            ..Default::default()
+                        },
+                    ));
+                }
+                pos = start + n + 1;
+                continue;
+            }
+        }
         let mut found = false;
         for (i, (a, b)) in MARKS.iter().enumerate() {
             if !body[pos..].starts_with(a) {
@@ -134,11 +184,171 @@ fn formatted(body: String) -> gpui::StyledText {
             }
         }
         if !found {
-            pos += body[pos..].chars().next().unwrap().len_utf8();
+            pos += body[pos..].chars().next().map_or(1, char::len_utf8);
         }
     }
     gpui::StyledText::new(body).with_highlights(spans)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrashedNote {
+    name: String,
+    body: String,
+    pos: usize,
+    pinned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditKind {
+    None,
+    Insert,
+    Delete,
+    Other,
+}
+
+fn clamp_char_boundary(s: &str, pos: usize) -> usize {
+    let mut p = pos.min(s.len());
+    while p > 0 && !s.is_char_boundary(p) {
+        p -= 1;
+    }
+    p
+}
+
+fn apply_mark(
+    body: &mut String,
+    pos: usize,
+    anchor: Option<usize>,
+    open: &str,
+    close: &str,
+) -> (usize, Option<usize>) {
+    let (start, end, had_sel) = if let Some(r) = selection(anchor, pos) {
+        (r.start, r.end, true)
+    } else {
+        let s = body[..pos]
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map_or(0, |(i, c)| i + c.len_utf8());
+        let e = pos
+            + body[pos..]
+                .find(char::is_whitespace)
+                .unwrap_or(body.len() - pos);
+        (s, e, false)
+    };
+
+    // Toggle off if selection itself is wrapped by open..close
+    let slice = &body[start..end];
+    if slice.len() >= open.len() + close.len()
+        && slice.starts_with(open)
+        && slice.ends_with(close)
+    {
+        let inner = slice[open.len()..slice.len() - close.len()].to_string();
+        let inner_len = inner.len();
+        body.replace_range(start..end, &inner);
+        return if had_sel {
+            (start + inner_len, Some(start))
+        } else {
+            (start + inner_len, None)
+        };
+    }
+
+    // Toggle off if immediately surrounded by open and close
+    if start >= open.len()
+        && end + close.len() <= body.len()
+        && &body[start - open.len()..start] == open
+        && &body[end..end + close.len()] == close
+    {
+        body.replace_range(end..end + close.len(), "");
+        body.replace_range(start - open.len()..start, "");
+        let new_start = start - open.len();
+        let new_end = end - open.len();
+        return if had_sel {
+            (new_end, Some(new_start))
+        } else {
+            (new_end, None)
+        };
+    }
+
+    body.insert_str(end, close);
+    body.insert_str(start, open);
+    if had_sel {
+        (end + open.len() + close.len(), Some(start))
+    } else {
+        let new_pos = end + open.len() + if start == end { 0 } else { close.len() };
+        (new_pos, None)
+    }
+}
+
+fn enter_checklist(body: &mut String, pos: usize) -> Option<usize> {
+    let line_start = body[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let line_end = body[pos..].find('\n').map_or(body.len(), |i| pos + i);
+    let line = &body[line_start..line_end];
+    let prefix = if line.starts_with("- [ ] ") || line.starts_with("- [x] ") || line.starts_with("- [X] ") {
+        6
+    } else {
+        return None;
+    };
+    if line[prefix..].trim().is_empty() && pos == line_end {
+        body.replace_range(line_start..line_end, "");
+        Some(line_start)
+    } else {
+        let ins = "\n- [ ] ";
+        body.insert_str(pos, ins);
+        Some(pos + ins.len())
+    }
+}
+
+fn toggle_checklist_at(body: &mut String, pos: usize) -> Option<usize> {
+    let line_start = body[..pos].rfind('\n').map_or(0, |i| i + 1);
+    let rest = &body[line_start..];
+    if rest.starts_with("- [ ] ") {
+        body.replace_range(line_start..line_start + 6, "- [x] ");
+        Some(pos)
+    } else if rest.starts_with("- [x] ") || rest.starts_with("- [X] ") {
+        body.replace_range(line_start..line_start + 6, "- [ ] ");
+        Some(pos)
+    } else {
+        None
+    }
+}
+
+fn local_timestamp_stamp() -> String {
+    Command::new("date")
+        .arg("+[%H:%M] ")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim_end_matches('\n').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "[--:--] ".into())
+}
+
+fn rename_note_files(dir: &Path, old_name: &str, new_name: &str) -> io::Result<()> {
+    let old_md = dir.join(filename(old_name));
+    let new_md = dir.join(filename(new_name));
+    if new_name.trim().is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Nome vazio"));
+    }
+    if old_md != new_md && new_md.exists() {
+        return Err(io::Error::new(io::ErrorKind::AlreadyExists, "Já existe uma nota com esse nome"));
+    }
+    if old_md.is_file() && old_md != new_md {
+        fs::rename(&old_md, &new_md)?;
+    }
+    store(&new_md.with_extension("name"), new_name)?;
+    if old_md != new_md {
+        let _ = fs::remove_file(old_md.with_extension("name"));
+        for ext in ["pin", "cursor"] {
+            let src = old_md.with_extension(ext);
+            let dst = new_md.with_extension(ext);
+            if src.is_file() {
+                let _ = fs::rename(src, dst);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[path = "autosave.rs"]
 mod autosave;
 
@@ -150,6 +360,7 @@ struct Notes {
     sidebar: bool,
     settings: bool,
     creating: Option<String>,
+    renaming: Option<String>,
     ruled: bool,
     serif: bool,
     focus: FocusHandle,
@@ -163,7 +374,10 @@ struct Notes {
     scroll: ScrollHandle,
     search: Option<String>,
     undo: Vec<(String, usize)>,
-    last_trashed: Option<(String, String, usize)>,
+    redo: Vec<(String, usize)>,
+    last_edit_at: Option<std::time::Instant>,
+    last_edit_kind: EditKind,
+    trashed_stack: Vec<TrashedNote>,
     pinned: bool,
 }
 impl Notes {
@@ -224,6 +438,9 @@ impl Notes {
         };
         self.pinned = path.with_extension("pin").exists();
         self.undo.clear();
+        self.redo.clear();
+        self.last_edit_at = None;
+        self.last_edit_kind = EditKind::None;
         self.anchor = None;
         self.scroll.set_offset(point(px(0.), px(0.)));
         self.pos = fs::read_to_string(path.with_extension("cursor"))
@@ -266,13 +483,22 @@ impl Notes {
         let trashed_name = self.names[self.index].clone();
         let trashed_body = self.body.clone();
         let trashed_pos = self.pos;
+        let trashed_pinned = self.pinned;
         let moved=note_files::trash(&path);
         okami_core::diagnostics::record(okami_core::diagnostics::Event::NoteTrash,(!moved).then_some(-1));
         if !moved {
             self.error = "Não foi possível mover à lixeira".into();
             return;
         }
-        self.last_trashed = Some((trashed_name, trashed_body, trashed_pos));
+        if self.trashed_stack.len() >= 5 {
+            self.trashed_stack.remove(0);
+        }
+        self.trashed_stack.push(TrashedNote {
+            name: trashed_name,
+            body: trashed_body,
+            pos: trashed_pos,
+            pinned: trashed_pinned,
+        });
         self.names.remove(self.index);
         if self.names.is_empty() {
             self.names.push(context());
@@ -282,33 +508,110 @@ impl Notes {
         self.pos = 0;
         self.select(0);
     }
-    fn mark(&mut self, i: usize, cx: &mut Context<Self>) {
-        self.anchor = None;
-        let (a, b) = MARKS[i];
-        let start = self.body[..self.pos]
-            .char_indices()
-            .rev()
-            .find(|(_, c)| c.is_whitespace())
-            .map_or(0, |(i, c)| i + c.len_utf8());
-        let end = self.pos
-            + self.body[self.pos..]
-                .find(char::is_whitespace)
-                .unwrap_or(self.body.len() - self.pos);
-        if self.undo.len() >= 50 {
-            self.undo.remove(0);
+    fn open_current_md(&mut self) {
+        if !self.flush() {
+            return;
         }
-        self.undo.push((self.body.clone(), self.pos));
-        self.body.insert_str(end, b);
-        self.body.insert_str(start, a);
-        self.pos = end + a.len() + if start == end { 0 } else { b.len() };
-        self.dirty = true;
-        self.schedule(cx);
+        let path = self.path();
+        if !path.is_file() {
+            if store(&path, &self.body).is_err()
+                || store(&path.with_extension("name"), &self.names[self.index]).is_err()
+            {
+                self.error = "Não foi possível gravar a nota antes de abrir".into();
+                return;
+            }
+        }
+        let mut cmd = Command::new("xdg-open");
+        cmd.arg(&path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        if let Err(e) = cmd.spawn() {
+            self.error = format!("Falha ao abrir .md: {e}");
+        }
+    }
+    fn ensure_cursor_visible(&self) {
+        let line_idx = self.body[..self.pos.min(self.body.len())]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let cursor_y = (line_idx as f32) * 24.0;
+        let cur_offset = self.scroll.offset();
+        let view_top = (-cur_offset.y).max(px(0.));
+        let view_h = px(260.);
+        if px(cursor_y) < view_top {
+            self.scroll.set_offset(point(px(0.), px(-cursor_y)));
+        } else if px(cursor_y + 24.0) > view_top + view_h {
+            let target = (cursor_y + 24.0 - 260.0).max(0.0);
+            self.scroll.set_offset(point(px(0.), px(-target)));
+        }
+    }
+    fn record_undo(&mut self, old: String, prev_pos: usize, kind: EditKind, force_break: bool) {
+        let now = std::time::Instant::now();
+        let same_burst = !force_break
+            && kind == self.last_edit_kind
+            && matches!(kind, EditKind::Insert | EditKind::Delete)
+            && self
+                .last_edit_at
+                .is_some_and(|t| now.duration_since(t) < std::time::Duration::from_millis(500));
+        self.last_edit_at = Some(now);
+        self.last_edit_kind = kind;
+        self.redo.clear();
+        if !same_burst {
+            if self.undo.len() >= 50 {
+                self.undo.remove(0);
+            }
+            self.undo.push((old, prev_pos));
+        }
+    }
+    fn mark(&mut self, i: usize, cx: &mut Context<Self>) {
+        let (a, b) = MARKS[i];
+        let old = self.body.clone();
+        let prev_pos = self.pos;
+        let (new_pos, new_anchor) = apply_mark(&mut self.body, self.pos, self.anchor, a, b);
+        self.pos = new_pos;
+        self.anchor = new_anchor;
+        if old != self.body {
+            self.record_undo(old, prev_pos, EditKind::Other, true);
+            self.dirty = true;
+            self.schedule(cx);
+        }
     }
     fn key(&mut self, e: &KeyDownEvent, w: &mut Window, cx: &mut Context<Self>) {
         let k = e.keystroke.key.as_str();
         let ctrl = e.keystroke.modifiers.control;
-        if (k == "enter" && (self.creating.is_some() || self.search.is_some())
+        if (k == "enter" && (self.creating.is_some() || self.renaming.is_some() || self.search.is_some())
             || ctrl && k == "p") && !self.flush() {
+            cx.notify();
+            return;
+        }
+        if let Some(title) = &mut self.renaming {
+            match k {
+                "escape" => self.renaming = None,
+                "backspace" => {
+                    let len = title.len();
+                    okami_core::text_edit::backspace_grapheme(title, len);
+                }
+                "enter" => {
+                    let new_name = title.trim().to_string();
+                    let old_name = self.names[self.index].clone();
+                    if !new_name.is_empty() && new_name != old_name {
+                        match rename_note_files(&self.dir, &old_name, &new_name) {
+                            Ok(()) => {
+                                self.names[self.index] = new_name;
+                                self.error.clear();
+                            }
+                            Err(e) => self.error = e.to_string(),
+                        }
+                    }
+                    self.renaming = None;
+                }
+                _ => {
+                    if let Some(t) = &e.keystroke.key_char {
+                        title.push_str(t)
+                    }
+                }
+            }
             cx.notify();
             return;
         }
@@ -391,29 +694,50 @@ impl Notes {
             match k {
                 "escape" => self.search = None,
                 "backspace" => {
-                    query.pop();
+                    let len = query.len();
+                    okami_core::text_edit::backspace_grapheme(query, len);
                 }
                 "enter" => {
                     let q = query.to_lowercase();
-                    for step in 1..=self.names.len() {
-                        let i = (self.index + step) % self.names.len();
-                        let path = self.dir.join(filename(&self.names[i]));
-                        if self.names[i].to_lowercase().contains(&q)
-                            || fs::read_to_string(path)
-                                .unwrap_or_default()
-                                .to_lowercase()
-                                .contains(&q)
-                        {
-                            let old = self.index;
-                            self.index = i;
-                            if let Err(e) = self.load() {
-                                self.index = old;
-                                self.error = e.to_string();
+                    if !q.is_empty() {
+                        // 1. Try next match in current note after cursor
+                        let cur_lower = self.body.to_lowercase();
+                        let search_from = clamp_char_boundary(&cur_lower, self.pos);
+                        let found_here = cur_lower[search_from..]
+                            .find(&q)
+                            .map(|off| search_from + off)
+                            .or_else(|| cur_lower.find(&q));
+                        if let Some(start) = found_here {
+                            let end = clamp_char_boundary(&self.body, start + q.len());
+                            let start = clamp_char_boundary(&self.body, start);
+                            self.anchor = Some(start);
+                            self.pos = end;
+                            self.ensure_cursor_visible();
+                            cx.notify();
+                            return;
+                        }
+                        // 2. Otherwise search across other notes
+                        for step in 1..=self.names.len() {
+                            let i = (self.index + step) % self.names.len();
+                            let path = self.dir.join(filename(&self.names[i]));
+                            let content = fs::read_to_string(path).unwrap_or_default();
+                            if self.names[i].to_lowercase().contains(&q)
+                                || content.to_lowercase().contains(&q)
+                            {
+                                let old = self.index;
+                                self.index = i;
+                                if let Err(e) = self.load() {
+                                    self.index = old;
+                                    self.error = e.to_string();
+                                } else if let Some(off) = self.body.to_lowercase().find(&q) {
+                                    self.anchor = Some(clamp_char_boundary(&self.body, off));
+                                    self.pos = clamp_char_boundary(&self.body, off + q.len());
+                                    self.ensure_cursor_visible();
+                                }
+                                break;
                             }
-                            break;
                         }
                     }
-                    self.search = None;
                 }
                 _ => {
                     if let Some(t) = &e.keystroke.key_char {
@@ -421,6 +745,11 @@ impl Notes {
                     }
                 }
             }
+            cx.notify();
+            return;
+        }
+        if k == "f2" && self.error.is_empty() {
+            self.renaming = Some(self.names[self.index].clone());
             cx.notify();
             return;
         }
@@ -478,40 +807,79 @@ impl Notes {
         let mut insert = String::new();
         let previous_pos = self.pos;
         let old = if matches!(k, "backspace" | "delete" | "enter" | "space")
-            || ctrl && matches!(k, "v" | "l" | "x")
+            || ctrl && matches!(k, "v" | "l" | "x" | "d")
             || (!ctrl && e.keystroke.key_char.is_some())
         {
             Some(self.body.clone())
         } else {
             None
         };
+        let mut edit_kind = EditKind::Insert;
+        let mut force_undo_break = false;
         match k {
-            "z" if ctrl => {
-                if let Some((body, pos)) = self.undo.pop() {
+            "z" if ctrl && shift => {
+                if let Some((body, pos)) = self.redo.pop() {
+                    self.undo.push((self.body.clone(), self.pos));
                     self.anchor = None;
                     self.body = body;
-                    self.pos = pos;
-                } else if let Some((name, body, pos)) = self.last_trashed.take() {
-                    let restore_path = self.dir.join(note_files::filename(&name));
-                    if store(&restore_path, &body).is_ok() {
-                        let _ = store(&restore_path.with_extension("name"), &name);
-                        if !self.names.contains(&name) {
-                            self.names.insert(0, name.clone());
+                    self.pos = clamp_char_boundary(&self.body, pos);
+                    self.last_edit_kind = EditKind::None;
+                    self.dirty = true;
+                    self.schedule(cx);
+                    self.ensure_cursor_visible();
+                    cx.notify();
+                }
+                return;
+            }
+            "y" if ctrl => {
+                if let Some((body, pos)) = self.redo.pop() {
+                    self.undo.push((self.body.clone(), self.pos));
+                    self.anchor = None;
+                    self.body = body;
+                    self.pos = clamp_char_boundary(&self.body, pos);
+                    self.last_edit_kind = EditKind::None;
+                    self.dirty = true;
+                    self.schedule(cx);
+                    self.ensure_cursor_visible();
+                    cx.notify();
+                }
+                return;
+            }
+            "z" if ctrl => {
+                if let Some((body, pos)) = self.undo.pop() {
+                    self.redo.push((self.body.clone(), self.pos));
+                    self.anchor = None;
+                    self.body = body;
+                    self.pos = clamp_char_boundary(&self.body, pos);
+                    self.last_edit_kind = EditKind::None;
+                    self.dirty = true;
+                    self.schedule(cx);
+                    self.ensure_cursor_visible();
+                    cx.notify();
+                } else if let Some(trashed) = self.trashed_stack.pop() {
+                    let restore_path = self.dir.join(note_files::filename(&trashed.name));
+                    if store(&restore_path, &trashed.body).is_ok() {
+                        let _ = store(&restore_path.with_extension("name"), &trashed.name);
+                        if trashed.pinned {
+                            let _ = store(&restore_path.with_extension("pin"), &trashed.name);
                         }
-                        if let Some(i) = self.names.iter().position(|n| n == &name) {
+                        if !self.names.contains(&trashed.name) {
+                            self.names.insert(0, trashed.name.clone());
+                        }
+                        if let Some(i) = self.names.iter().position(|n| n == &trashed.name) {
                             self.index = i;
                         }
                         self.anchor = None;
-                        self.body = body;
-                        self.pos = pos.min(self.body.len());
+                        self.body = trashed.body;
+                        self.pos = clamp_char_boundary(&self.body, trashed.pos);
+                        self.pinned = trashed.pinned;
                         self.dirty = false;
                         self.error.clear();
+                        self.ensure_cursor_visible();
                         cx.notify();
                     }
-                    return;
-                } else {
-                    return;
                 }
+                return;
             }
             "escape" if self.error.is_empty() => {
                 if self.flush() { w.remove_window(); } else { cx.notify(); }
@@ -558,26 +926,66 @@ impl Notes {
                         .map(str::len)
                         .sum::<usize>();
             }
-            "delete" | "backspace" if selected.is_some() => {}
-            "x" if ctrl => {}
+            "delete" | "backspace" if selected.is_some() => {
+                edit_kind = EditKind::Delete;
+                force_undo_break = true;
+            }
+            "x" if ctrl => {
+                edit_kind = EditKind::Delete;
+                force_undo_break = true;
+            }
             "backspace" => {
+                edit_kind = EditKind::Delete;
                 self.body.replace_range(before..self.pos, "");
                 self.pos = before
             }
-            "delete" => self.body.replace_range(self.pos..after, ""),
-            "enter" => insert.push('\n'),
-            "space" => insert.push(' '),
+            "delete" => {
+                edit_kind = EditKind::Delete;
+                self.body.replace_range(self.pos..after, "");
+            }
+            "enter" => {
+                force_undo_break = true;
+                if selected.is_none() {
+                    if let Some(next_pos) = enter_checklist(&mut self.body, self.pos) {
+                        self.pos = next_pos;
+                    } else {
+                        insert.push('\n');
+                    }
+                } else {
+                    insert.push('\n');
+                }
+            }
+            "space" if ctrl => {
+                edit_kind = EditKind::Other;
+                force_undo_break = true;
+                if let Some(next_pos) = toggle_checklist_at(&mut self.body, self.pos) {
+                    self.pos = next_pos;
+                } else {
+                    return;
+                }
+            }
+            "space" => {
+                force_undo_break = true;
+                insert.push(' ');
+            }
+            "d" if ctrl => {
+                edit_kind = EditKind::Other;
+                force_undo_break = true;
+                insert.push_str(&local_timestamp_stamp());
+            }
             "v" if ctrl => {
+                edit_kind = EditKind::Other;
+                force_undo_break = true;
                 insert = cx
                     .read_from_clipboard()
                     .and_then(|c| c.text())
                     .unwrap_or_default()
             }
-            "c" if ctrl => {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.body.clone()));
-                return;
+            "l" if ctrl => {
+                edit_kind = EditKind::Other;
+                force_undo_break = true;
+                insert.push_str("- [ ] ");
             }
-            "l" if ctrl => insert.push_str("- [ ] "),
             "s" if ctrl => {}
             _ if !ctrl && !e.keystroke.modifiers.alt && !e.keystroke.modifiers.platform => {
                 if let Some(t) = &e.keystroke.key_char {
@@ -600,13 +1008,10 @@ impl Notes {
         self.body.insert_str(self.pos, &insert);
         self.pos += insert.len();
         if let Some(old) = old.filter(|s| *s != self.body) {
-            if self.undo.len() >= 50 {
-                self.undo.remove(0);
-            }
-            self.last_trashed = None;
-            self.undo.push((old, previous_pos));
+            self.record_undo(old, previous_pos, edit_kind, force_undo_break);
         }
         self.dirty |= !motion;
+        self.ensure_cursor_visible();
         if ctrl && k == "s" { self.flush(); } else { self.schedule(cx); }
         cx.notify();
     }
@@ -649,17 +1054,17 @@ impl Render for Notes {
             )
             .child({
                 let mut bar = div().flex().flex_wrap().items_center().gap_1();
-                for (i, label) in ["☰", "+", "B", "𝑰", "Realce", "Cor", "⚙", "Lixeira"]
+                for (i, label) in ["☰", "+", "B", "𝑰", "Realce", "Cor", "⚙", "MD", "Lixeira"]
                     .into_iter()
                     .enumerate()
                 {
-                    let label = if i == 7 && !self.path().is_file() {
+                    let label = if i == 8 && !self.path().is_file() {
                         if self.names.len() == 1 { continue; }
                         "Descartar"
                     } else { label };
                     bar = bar.child(
                         div()
-                            .id(("tool", i)).min_w(px(40.)).min_h(px(40.)).flex().items_center().justify_center()
+                            .id(("tool", i)).min_w(px(36.)).min_h(px(36.)).flex().items_center().justify_center()
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -670,8 +1075,9 @@ impl Render for Notes {
                                 match i {
                                     0 => this.sidebar = !this.sidebar,
                                     1 => this.creating = Some(String::new()),
-                                    7 => this.trash(),
                                     6 => this.settings = !this.settings,
+                                    7 => this.open_current_md(),
+                                    8 => this.trash(),
                                     _ => this.mark(i - 2, cx),
                                 }
                                 cx.notify();
@@ -720,8 +1126,11 @@ impl Render for Notes {
             .when_some(self.creating.as_ref(), |d, q| {
                 d.child(format!("Título  /  {q}│"))
             })
+            .when_some(self.renaming.as_ref(), |d, q| {
+                d.child(format!("Renomear  /  {q}│"))
+            })
             .when_some(self.search.as_ref(), |d, q| {
-                d.child(format!("Busca  /  {q}│"))
+                d.child(format!("Busca (Enter próx. · Esc)  /  {q}│"))
             })
             .child(
                 div()
@@ -742,6 +1151,8 @@ impl Render for Notes {
                                         .enumerate()
                                         .filter(|(_, n)| self.dir.join(filename(n)).is_file())
                                         .map(|(i, name)| {
+                                            let is_pin = self.dir.join(filename(name)).with_extension("pin").exists();
+                                            let label = if is_pin { format!("★ {name}") } else { name.clone() };
                                             div()
                                                 .id(("note", i))
                                                 .cursor_pointer()
@@ -751,7 +1162,7 @@ impl Render for Notes {
                                                 } else {
                                                     p.text_muted
                                                 })
-                                                .child(name.clone())
+                                                .child(label)
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.select(i);
                                                     cx.notify();
@@ -774,9 +1185,22 @@ impl Render for Notes {
                                 p.font_family
                             })
                             .text_size(okami_ui::typeface::text_px(15.))
-                            .children(body.split('\n').map(|line| {
+                            .children(body.split('\n').enumerate().map(|(line_i, line)| {
                                 let start = offset;
                                 offset += line.len() + 1;
+                                let raw_line_end = self
+                                    .body
+                                    .split('\n')
+                                    .take(line_i + 1)
+                                    .enumerate()
+                                    .map(|(k, l)| l.len() + usize::from(k > 0))
+                                    .sum::<usize>();
+                                let raw_line_start = self
+                                    .body
+                                    .split('\n')
+                                    .take(line_i)
+                                    .map(|l| l.len() + 1)
+                                    .sum::<usize>();
                                 let highlight = selected
                                     .as_ref()
                                     .map(|r| {
@@ -785,10 +1209,27 @@ impl Render for Notes {
                                     })
                                     .filter(|r| !r.is_empty());
                                 div()
+                                    .id(("line", line_i))
                                     .min_h(px(24.))
+                                    .cursor_text()
                                     .when(self.ruled, |d| {
                                         d.border_b_1().border_color(p.border_subtle)
                                     })
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.anchor = None;
+                                            let target = clamp_char_boundary(&this.body, raw_line_start);
+                                            if toggle_checklist_at(&mut this.body, target).is_some() {
+                                                this.pos = clamp_char_boundary(&this.body, raw_line_end);
+                                                this.dirty = true;
+                                                this.schedule(cx);
+                                            } else {
+                                                this.pos = clamp_char_boundary(&this.body, raw_line_end);
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
                                     .child(if let Some(r) = highlight {
                                         gpui::StyledText::new(line.to_owned()).with_highlights([(
                                             r,
@@ -799,7 +1240,7 @@ impl Render for Notes {
                                             },
                                         )])
                                     } else {
-                                        formatted(line.to_string())
+                                        formatted(line.to_string(), &p)
                                     })
                             })),
                     ),
@@ -1000,11 +1441,15 @@ pub fn run() {
                     scroll: ScrollHandle::new(),
                     search: None,
                     undo: vec![],
-                    last_trashed: None,
+                    redo: vec![],
+                    last_edit_at: None,
+                    last_edit_kind: EditKind::None,
+                    trashed_stack: vec![],
                     pinned: false,
                     sidebar: false,
                     settings: std::env::args().any(|a| a == "--settings"),
                     creating: None,
+                    renaming: None,
                     ruled: prefs.contains("ruled"),
                     serif: prefs.contains("serif"),
                 };
@@ -1096,4 +1541,57 @@ fn store_atomic_permissions_and_no_leftover_tmp() {
     assert_eq!(entries.len(), 1);
     assert!(!entries[0].file_name().to_string_lossy().ends_with(".tmp"));
     fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn mark_wraps_selection_and_toggles_off_cleanly() {
+    let mut body = "olá mundo bonito".to_string();
+    // Wrap selection "mundo bonito"
+    let len = body.len();
+    let (pos, anchor) = apply_mark(&mut body, len, Some(5), "**", "**");
+    assert_eq!(body, "olá **mundo bonito**");
+    assert_eq!(anchor, Some(5));
+    // Applying again toggles off instead of duplicating
+    let (pos2, _) = apply_mark(&mut body, pos, anchor, "**", "**");
+    assert_eq!(body, "olá mundo bonito");
+    assert_eq!(pos2, body.len());
+}
+
+#[test]
+fn checklist_enter_and_toggle_work() {
+    let mut body = "- [ ] tarefa 1".to_string();
+    let len = body.len();
+    let p = enter_checklist(&mut body, len).unwrap();
+    assert_eq!(body, "- [ ] tarefa 1\n- [ ] ");
+    assert_eq!(p, body.len());
+    // Enter on empty checklist removes prefix
+    let p2 = enter_checklist(&mut body, p).unwrap();
+    assert_eq!(body, "- [ ] tarefa 1\n");
+    assert_eq!(p2, body.len());
+    // Toggle first line
+    toggle_checklist_at(&mut body, 0).unwrap();
+    assert_eq!(body, "- [x] tarefa 1\n");
+    toggle_checklist_at(&mut body, 0).unwrap();
+    assert_eq!(body, "- [ ] tarefa 1\n");
+}
+
+#[test]
+fn rename_note_files_moves_metadata_and_blocks_collision() {
+    let dir = std::env::temp_dir().join(format!("fumi-rename-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let a = dir.join(filename("Origem"));
+    let b = dir.join(filename("Ocupado"));
+    store(&a, "corpo").unwrap();
+    store(&a.with_extension("name"), "Origem").unwrap();
+    store(&a.with_extension("pin"), "Origem").unwrap();
+    store(&b, "outro").unwrap();
+
+    assert!(rename_note_files(&dir, "Origem", "Ocupado").is_err());
+    rename_note_files(&dir, "Origem", "Destino").unwrap();
+    let dst = dir.join(filename("Destino"));
+    assert_eq!(fs::read_to_string(&dst).unwrap(), "corpo");
+    assert!(dst.with_extension("pin").is_file());
+    assert!(!a.exists());
+    let _ = fs::remove_dir_all(&dir);
 }
