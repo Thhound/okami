@@ -27,8 +27,9 @@ use config::{
 };
 use devices::{
     DiskHardware, PartitionInfo, StorageSnapshot, eject_block_device, is_gvfs_path,
-    mount_block_device, mount_ssh_bookmark, parse_gvfs_sftp_path, scan_storage,
-    storage_fingerprint, unmount_block_device, unmount_ssh_bookmark,
+    RemoteKind, detect_remote_context, mount_block_device, mount_ssh_bookmark,
+    parse_gvfs_sftp_path, scan_storage, storage_fingerprint, unmount_block_device,
+    unmount_ssh_bookmark,
 };
 use disk_tools::{
     FormatFs, ToolReport, run_format_partition, run_fsck_check, run_fstrim, run_smart_health,
@@ -611,6 +612,7 @@ struct TanaView {
 
     split_drag: Option<(f32,f32)>,
     resizing_sidebar: bool,
+    resizing_col: Option<(ColumnKind, f32, f32)>,
     sidebar_scroll: ScrollHandle,
     busy_label: Option<String>,
 }
@@ -690,6 +692,7 @@ impl TanaView {
             toast: None,
             split_drag: None,
             resizing_sidebar: false,
+            resizing_col: None,
             sidebar_scroll: ScrollHandle::new(),
             busy_label: None,
         };
@@ -4627,6 +4630,14 @@ impl TanaView {
         let is_active = self.active_pane == pane_idx;
         let split = self.config.split_view;
         let pane = &self.panes[pane_idx];
+        let remote_ctx = match &pane.location {
+            PaneLocation::Dir(d) => detect_remote_context(d, &self.config.ssh_bookmarks),
+            _ => None,
+        };
+        let remote_accent: Option<gpui::Rgba> = remote_ctx.as_ref().map(|ctx| match ctx.kind {
+            RemoteKind::Ssh => p.warn,
+            RemoteKind::Ftp => gpui::rgb(0x38bdf8),
+        });
 
         let mut container = div()
             .id(("pane-box", pane_idx))
@@ -4634,6 +4645,7 @@ impl TanaView {
             .min_w_0()
             .h_full()
             .bg(p.bg)
+            .when_some(remote_accent, |d, col| d.border_2().border_color(col))
             .flex()
             .flex_col()
             .overflow_hidden()
@@ -4660,6 +4672,55 @@ impl TanaView {
 
         if split {
             container.style().flex_grow = Some(if pane_idx==0 {self.config.split_ratio} else {1.0-self.config.split_ratio});
+        }
+        if let (Some(ctx), Some(r_col)) = (&remote_ctx, remote_accent) {
+            let proto = match ctx.kind {
+                RemoteKind::Ssh => "SSH / SFTP",
+                RemoteKind::Ftp => "FTP",
+            };
+            container = container.child(
+                div()
+                    .w_full()
+                    .h(px(24.0))
+                    .px(px(10.0))
+                    .bg(okami_ui::with_alpha(r_col, 0.14))
+                    .border_b_1()
+                    .border_color(r_col)
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .text_size(okami_ui::typeface::text_px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(3.0))
+                                    .bg(r_col)
+                                    .text_color(p.accent_fg)
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(proto),
+                            )
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text)
+                                    .child(ctx.label.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_color(p.text_muted)
+                            .child("Conexão remota — alterações afetam o servidor"),
+                    ),
+            );
         }
         if split {
             let title = match &pane.location {
@@ -5193,7 +5254,8 @@ impl TanaView {
                     this.refresh_pane(pane_idx, cx);
                     cx.notify();
                 }));
-            if let Some(w) = col_kind.width() {
+            let cur_w = self.config.column_width(col_kind);
+            if let Some(w) = cur_w {
                 el = el.w(px(w)).flex_shrink_0();
             } else {
                 el = el.flex_1().min_w(px(140.0));
@@ -5247,10 +5309,46 @@ impl TanaView {
                             .child("›"),
                     )
                 });
-            row = row.child(
-                el.child(div().child(format!("{label}{arrow}")))
-                    .child(shift_btns),
-            );
+            let is_resizing_this = self
+                .resizing_col
+                .is_some_and(|(rc, _, _)| rc == col_kind);
+            let mut cell = el
+                .child(div().overflow_x_hidden().child(format!("{label}{arrow}")))
+                .child(shift_btns);
+            if let Some(w) = cur_w {
+                cell = cell.relative().child(
+                    div()
+                        .id(("hdr-col-resize", pane_idx * 32 + vi))
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .right_0()
+                        .w(px(6.0))
+                        .cursor_col_resize()
+                        .bg(if is_resizing_this {
+                            p.accent
+                        } else {
+                            gpui::rgba(0x00000000).into()
+                        })
+                        .hover(|s| s.bg(p.accent))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if ev.click_count >= 2 {
+                                    this.resizing_col = None;
+                                    this.config.reset_column_width(col_kind);
+                                    this.config.save();
+                                } else {
+                                    this.resizing_col =
+                                        Some((col_kind, f32::from(ev.position.x), w));
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                );
+            }
+            row = row.child(cell);
         }
 
         row
@@ -5741,9 +5839,10 @@ impl TanaView {
                                     } else {
                                         format_size(entry.size)
                                     };
+                                    let col_w = this.config.column_width(ColumnKind::Size).unwrap_or(142.0);
                                     row_el = row_el.child(
                                         div()
-                                            .w(px(142.0))
+                                            .w(px(col_w))
                                             .flex_shrink_0()
                                             .px(px(6.0))
                                             .flex()
@@ -5756,9 +5855,10 @@ impl TanaView {
                                     );
                                 }
                                 ColumnKind::Kind => {
+                                    let col_w = this.config.column_width(ColumnKind::Kind).unwrap_or(124.0);
                                     row_el = row_el.child(
                                         div()
-                                            .w(px(124.0))
+                                            .w(px(col_w))
                                             .flex_shrink_0()
                                             .px(px(6.0))
                                             .overflow_x_hidden()
@@ -5769,9 +5869,10 @@ impl TanaView {
                                     );
                                 }
                                 ColumnKind::Extension => {
+                                    let col_w = this.config.column_width(ColumnKind::Extension).unwrap_or(64.0);
                                     row_el = row_el.child(
                                         div()
-                                            .w(px(64.0))
+                                            .w(px(col_w))
                                             .flex_shrink_0()
                                             .px(px(6.0))
                                             .overflow_x_hidden()
@@ -5786,13 +5887,15 @@ impl TanaView {
                                     );
                                 }
                                 ColumnKind::Modified => {
+                                    let col_w = this.config.column_width(ColumnKind::Modified).unwrap_or(128.0);
                                     row_el = row_el.child(
                                         div()
-                                            .w(px(128.0))
+                                            .w(px(col_w))
                                             .flex_shrink_0()
                                             .px(px(6.0))
                                             .flex()
                                             .justify_end()
+                                            .overflow_x_hidden()
                                             .whitespace_nowrap()
                                             .text_size(okami_ui::typeface::text_px(10.5))
                                             .text_color(p.text_muted)
@@ -5800,13 +5903,15 @@ impl TanaView {
                                     );
                                 }
                                 ColumnKind::Created => {
+                                    let col_w = this.config.column_width(ColumnKind::Created).unwrap_or(128.0);
                                     row_el = row_el.child(
                                         div()
-                                            .w(px(128.0))
+                                            .w(px(col_w))
                                             .flex_shrink_0()
                                             .px(px(6.0))
                                             .flex()
                                             .justify_end()
+                                            .overflow_x_hidden()
                                             .whitespace_nowrap()
                                             .text_size(okami_ui::typeface::text_px(10.5))
                                             .text_color(p.text_muted)
@@ -5819,11 +5924,13 @@ impl TanaView {
                                     );
                                 }
                                 ColumnKind::Permissions => {
+                                    let col_w = this.config.column_width(ColumnKind::Permissions).unwrap_or(94.0);
                                     row_el = row_el.child(
                                         div()
-                                            .w(px(94.0))
+                                            .w(px(col_w))
                                             .flex_shrink_0()
                                             .px(px(6.0))
+                                            .overflow_x_hidden()
                                             .whitespace_nowrap()
                                             .text_size(okami_ui::typeface::text_px(10.0))
                                             .text_color(p.text_muted)
@@ -5835,9 +5942,10 @@ impl TanaView {
                                     );
                                 }
                                 ColumnKind::Owner => {
+                                    let col_w = this.config.column_width(ColumnKind::Owner).unwrap_or(96.0);
                                     row_el = row_el.child(
                                         div()
-                                            .w(px(96.0))
+                                            .w(px(col_w))
                                             .flex_shrink_0()
                                             .px(px(6.0))
                                             .overflow_x_hidden()
@@ -7203,6 +7311,7 @@ impl TanaView {
                                 cx.stop_propagation();
                                 this.focus_handle.focus(w, cx);
                                 this.config.column_order = ColumnKind::ALL.to_vec();
+                                this.config.reset_all_column_widths();
                                 this.config.save();
                                 cx.notify();
                             }))
@@ -10976,6 +11085,17 @@ impl Render for TanaView {
                 cx.notify();
             }))
             .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+                if let Some((col, start_x, start_w)) = this.resizing_col {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let next_w = (start_w + (f32::from(ev.position.x) - start_x)).clamp(56.0, 520.0);
+                        this.config.set_column_width(col, next_w);
+                    } else {
+                        this.resizing_col = None;
+                        this.config.save();
+                    }
+                    cx.notify();
+                    return;
+                }
                 if let Some((start,ratio))=this.split_drag {
                     if ev.pressed_button==Some(MouseButton::Left) {
                         let min=(180.0/pane_width).min(0.45);
@@ -10999,6 +11119,10 @@ impl Render for TanaView {
                 }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _ev: &MouseUpEvent, _, cx| {
+                if this.resizing_col.take().is_some() {
+                    this.config.save();
+                    cx.notify();
+                }
                 if this.split_drag.take().is_some() {this.config.save();}
                 if this.resizing_sidebar {
                     this.resizing_sidebar = false;

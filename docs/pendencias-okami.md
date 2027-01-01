@@ -101,3 +101,7 @@ Decisões técnicas a partir do brief de auditoria geral pós-`1568be2`:
 ## Evolução do Fumi · 01/01/2027
 
 Aplicadas as melhorias do brief `05_fumi_correcoes_ergonomia_e_evolucao.md` (mark com seleção/toggle, Undo agrupado + Redo, pilha `trashed_stack` restaurando `.pin`, busca com destaque e auto-scroll, clique em linhas/checklists, checklists vivos, renomeação `F2`, `Ctrl+D`, estilização Markdown leve e botão explícito `MD` na barra superior para abrir o `.md` atual diretamente — sem ponte automática ao ecossistema). 13 testes unitários do Fumi aprovados.
+
+## Evolução do Tana · colunas redimensionáveis e visual SSH/FTP · 01/01/2027
+
+Implementado redimensionamento persistente de colunas na visão lista detalhada (`column_widths` em `config.rs`, alça de 6 px com `stop_propagation()` e duplo clique para resetar, travado por teste unitário `column_widths_persist_clamp_and_reset`) e destaque visual por painel em conexões SSH/SFTP (`p.warn`) e FTP (`#38bdf8`) com borda de 2 px e faixa de contexto remoto. Validado com 59 testes do Tana + ensaio de sessão com 10.000 arquivos.

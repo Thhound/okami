@@ -914,9 +914,124 @@ fn parse_lsblk_pairs(line: &str) -> HashMap<String, String> {
     map
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteKind {
+    Ssh,
+    Ftp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteContext {
+    pub kind: RemoteKind,
+    pub host: String,
+    pub label: String,
+}
+
+pub fn detect_remote_context(path: &Path, bookmarks: &[SshBookmark]) -> Option<RemoteContext> {
+    if let Some((label, _bm, _sub)) = parse_gvfs_sftp_path(path, bookmarks) {
+        return Some(RemoteContext {
+            kind: RemoteKind::Ssh,
+            host: label.clone(),
+            label,
+        });
+    }
+    let s = path.to_string_lossy();
+    if let Some(after) = s.split("/gvfs/").nth(1) {
+        let mount = after.split('/').next().unwrap_or("");
+        if let Some(rest) = mount
+            .strip_prefix("ftp:")
+            .or_else(|| mount.strip_prefix("ftps:"))
+        {
+            let host = rest
+                .split(',')
+                .find_map(|kv| kv.strip_prefix("host="))
+                .unwrap_or("servidor")
+                .to_string();
+            return Some(RemoteContext {
+                kind: RemoteKind::Ftp,
+                label: host.clone(),
+                host,
+            });
+        }
+        if let Some(rest) = mount.strip_prefix("sftp:") {
+            let host = rest
+                .split(',')
+                .find_map(|kv| kv.strip_prefix("host="))
+                .unwrap_or("servidor")
+                .to_string();
+            return Some(RemoteContext {
+                kind: RemoteKind::Ssh,
+                label: host.clone(),
+                host,
+            });
+        }
+    }
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        let mut best: Option<(usize, RemoteKind, String)> = None;
+        for line in mounts.lines() {
+            let mut cols = line.split_whitespace();
+            let Some(source) = cols.next() else { continue };
+            let Some(mp_raw) = cols.next() else { continue };
+            let Some(fstype) = cols.next() else { continue };
+            let kind = match fstype {
+                "fuse.sshfs" => RemoteKind::Ssh,
+                "fuse.curlftpfs" | "ftpfs" => RemoteKind::Ftp,
+                _ => continue,
+            };
+            let mp = PathBuf::from(mp_raw.replace("\\040", " "));
+            if path.starts_with(&mp) {
+                let len = mp.as_os_str().len();
+                if best.as_ref().is_none_or(|(bl, _, _)| len > *bl) {
+                    let host = source
+                        .split(':')
+                        .next()
+                        .unwrap_or(source)
+                        .to_string();
+                    best = Some((len, kind, host));
+                }
+            }
+        }
+        if let Some((_, kind, host)) = best {
+            return Some(RemoteContext {
+                kind,
+                label: host.clone(),
+                host,
+            });
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detect_remote_context_identifies_gvfs_sftp_and_ftp() {
+        let bm = SshBookmark {
+            name: "homelab".into(),
+            user: "admin".into(),
+            host: "10.0.0.5".into(),
+            port: 22,
+            remote_path: "/".into(),
+        };
+        let sftp = gvfs_dir().join("sftp:host=10.0.0.5,user=admin/srv");
+        let r_ssh = detect_remote_context(&sftp, &[bm.clone()]).expect("ssh");
+        assert_eq!(r_ssh.kind, RemoteKind::Ssh);
+        assert_eq!(r_ssh.label, "homelab");
+
+        let ftp = gvfs_dir().join("ftp:host=files.example.org,user=pub/releases");
+        let r_ftp = detect_remote_context(&ftp, &[bm.clone()]).expect("ftp");
+        assert_eq!(r_ftp.kind, RemoteKind::Ftp);
+        assert_eq!(r_ftp.host, "files.example.org");
+
+        let ftps = gvfs_dir().join("ftps:host=secure.example.org/data");
+        let r_ftps = detect_remote_context(&ftps, &[bm]).expect("ftps");
+        assert_eq!(r_ftps.kind, RemoteKind::Ftp);
+        assert_eq!(r_ftps.host, "secure.example.org");
+
+        assert!(detect_remote_context(Path::new("/tmp"), &[]).is_none());
+    }
 
     #[test]
     fn parse_lsblk_pairs_decodes_hex_escapes() {

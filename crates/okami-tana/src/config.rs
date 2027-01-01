@@ -245,6 +245,7 @@ pub struct AppConfig {
     pub folders_first: bool,
     pub columns: ColumnVisibility,
     pub column_order: Vec<ColumnKind>,
+    pub column_widths: std::collections::HashMap<ColumnKind, f32>,
     pub ssh_bookmarks: Vec<SshBookmark>,
     pub sidebar_favorites: Vec<SidebarFavorite>,
 }
@@ -263,6 +264,7 @@ impl Default for AppConfig {
             folders_first: true,
             columns: ColumnVisibility::default(),
             column_order: ColumnKind::ALL.to_vec(),
+            column_widths: std::collections::HashMap::new(),
             ssh_bookmarks,
             sidebar_favorites: default_sidebar_favorites(),
         }
@@ -401,8 +403,43 @@ impl AppConfig {
         }
     }
 
+    pub fn column_width(&self, col: ColumnKind) -> Option<f32> {
+        if col == ColumnKind::Name {
+            return None;
+        }
+        self.column_widths
+            .get(&col)
+            .copied()
+            .or_else(|| col.width())
+            .map(|w| w.clamp(56.0, 520.0))
+    }
+
+    pub fn set_column_width(&mut self, col: ColumnKind, width: f32) {
+        if col == ColumnKind::Name || !width.is_finite() {
+            return;
+        }
+        self.column_widths.insert(col, width.clamp(56.0, 520.0));
+    }
+
+    pub fn reset_column_width(&mut self, col: ColumnKind) {
+        self.column_widths.remove(&col);
+    }
+
+    pub fn reset_all_column_widths(&mut self) {
+        self.column_widths.clear();
+    }
+
     pub fn to_json_string(&self) -> String {
         let col_order_str: Vec<&str> = self.column_order.iter().map(|c| c.key()).collect();
+        let mut col_widths_str: Vec<String> = ColumnKind::ALL
+            .iter()
+            .filter_map(|&c| {
+                self.column_widths
+                    .get(&c)
+                    .map(|w| format!("{}={:.1}", c.key(), w.clamp(56.0, 520.0)))
+            })
+            .collect();
+        col_widths_str.sort();
         let mut out = String::new();
         out.push_str("{\n");
         out.push_str(&format!(
@@ -430,6 +467,12 @@ impl AppConfig {
             "  \"column_order\": \"{}\",\n",
             col_order_str.join(",")
         ));
+        if !col_widths_str.is_empty() {
+            out.push_str(&format!(
+                "  \"column_widths\": \"{}\",\n",
+                col_widths_str.join(",")
+            ));
+        }
 
         out.push_str("  \"ssh_bookmarks\": [\n");
         for (i, bm) in self.ssh_bookmarks.iter().enumerate() {
@@ -604,6 +647,14 @@ impl AppConfig {
                     }
                 }
                 cfg.column_order = order;
+            } else if let Some(v) = parse_str_field(t, "column_widths") {
+                for pair in v.split(',') {
+                    if let Some((k, val)) = pair.split_once('=') {
+                        if let (Some(col), Ok(w)) = (ColumnKind::from_key(k.trim()), val.trim().parse::<f32>()) {
+                            cfg.set_column_width(col, w);
+                        }
+                    }
+                }
             }
         }
 
@@ -980,4 +1031,27 @@ fn split_ratio_roundtrip() {
     assert_eq!(cfg.split_ratio,0.5);
     cfg.split_ratio=0.372;
     assert_eq!(AppConfig::parse(&cfg.to_json_string()).split_ratio,0.372);
+}
+
+#[test]
+fn column_widths_persist_clamp_and_reset() {
+    let mut cfg = AppConfig::parse("{}");
+    assert_eq!(cfg.column_width(ColumnKind::Name), None);
+    assert_eq!(cfg.column_width(ColumnKind::Size), Some(142.0));
+
+    cfg.set_column_width(ColumnKind::Size, 260.0);
+    cfg.set_column_width(ColumnKind::Kind, 10.0);
+    cfg.set_column_width(ColumnKind::Modified, 9999.0);
+    cfg.set_column_width(ColumnKind::Name, 300.0);
+
+    let parsed = AppConfig::parse(&cfg.to_json_string());
+    assert_eq!(parsed.column_width(ColumnKind::Size), Some(260.0));
+    assert_eq!(parsed.column_width(ColumnKind::Kind), Some(56.0));
+    assert_eq!(parsed.column_width(ColumnKind::Modified), Some(520.0));
+    assert_eq!(parsed.column_width(ColumnKind::Name), None);
+
+    cfg.reset_column_width(ColumnKind::Size);
+    assert_eq!(cfg.column_width(ColumnKind::Size), Some(142.0));
+    cfg.reset_all_column_widths();
+    assert!(cfg.column_widths.is_empty());
 }

@@ -109,3 +109,13 @@ O documento previa grade, mas só havia lista e Recentes. Em app_main.rs adicion
 - Contexto e motivo — Atender `ShowItemProperties` em `org.freedesktop.FileManager1` e migrar `set_wallpaper` para `WmBackend`.
 - Decisão e alteração — Em `crates/okami-tana/src/file_manager.rs` e `app_main.rs`, `ShowItemProperties` abre o Tana com `--inspect` (ativando `preview_mode`) + `--select`. Em `fs_ops.rs`, `apply_wallpaper` usa `okami_core::wm::default_backend().set_wallpaper(path)`.
 - Validação e limites — Suíte completa do workspace aprovada (incluindo `file_manager::idle_renewal`).
+
+## 01/01/2027 · Redimensionamento persistente de colunas e visual SSH/FTP por painel · instalada
+
+- Contexto e motivo — Restaurar de forma permanente (com teste de regressão travando) o redimensionamento das colunas na visão lista detalhada e destacar visualmente painéis montados em SSH/SFTP ou FTP para evitar confusão entre pastas locais e remotas.
+- Decisão e alteração:
+  - Em `crates/okami-tana/src/config.rs`, adicionado `column_widths: HashMap<ColumnKind, f32>` persistido atomicamente em `config.json` com clamp `56..=520 px`, `reset_column_width` e `reset_all_column_widths`.
+  - Em `crates/okami-tana/src/app_main.rs`, alça de 6 px (`cursor_col_resize`) na borda direita de cada cabeçalho redimensionável com `stop_propagation()` (sem conflitar com arraste de reordenação nem ordenação), duplo clique para restaurar a largura padrão, sincronização com todas as células das linhas e reset no menu de colunas.
+  - Em `crates/okami-tana/src/devices.rs`, adicionados `RemoteKind`, `RemoteContext` e `detect_remote_context` (GVfs SFTP/FTP/FTPS, SSHFS e curlftpfs). Em `render_pane`, painéis remotos recebem borda de 2 px (`p.warn` para SSH/SFTP, ciano `#38bdf8` para FTP) e faixa de contexto remoto no topo do painel.
+- Validação e limites — 36 testes unitários do `okami-tana` (incluindo `column_widths_persist_clamp_and_reset` e `detect_remote_context_identifies_gvfs_sftp_and_ftp`), 23 testes de integração `transfers` e ensaio `test-tana-large.sh` com 10.000 arquivos aprovados.
+- Reversão — Restaurar `okami` do backup mais recente gerado pelo `integrations/install.sh`.
