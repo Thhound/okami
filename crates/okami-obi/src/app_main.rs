@@ -53,7 +53,7 @@ struct ObiView {
     tray_handle: Arc<TrayHandle>,
     clock: String,
     palette: UiPalette,
-    wave_phase: u8,
+    wave_t: f32,
     wave_task: Option<gpui::Task<()>>,
     _config_watch: Option<ConfigWatchGuard>,
 }
@@ -187,11 +187,14 @@ impl ObiView {
                                     view.wave_task = Some(cx.spawn(async move |this, cx| {
                                         loop {
                                             cx.background_executor()
-                                                .timer(Duration::from_millis(140))
+                                                .timer(Duration::from_millis(33))
                                                 .await;
                                             let keep = this.update(cx, |v, cx| {
                                                 if v.audio.playing && !v.audio.muted {
-                                                    v.wave_phase = v.wave_phase.wrapping_add(1);
+                                                    v.wave_t += 0.14;
+                                                    if v.wave_t > std::f32::consts::TAU * 16.0 {
+                                                        v.wave_t -= std::f32::consts::TAU * 16.0;
+                                                    }
                                                     cx.notify();
                                                     true
                                                 } else {
@@ -234,7 +237,7 @@ impl ObiView {
             tray_handle,
             clock: initial_clock,
             palette,
-            wave_phase: 0,
+            wave_t: 0.0,
             wave_task: None,
             _config_watch: config_watch,
         }
@@ -585,20 +588,25 @@ impl Render for ObiView {
         let audio_icon = format_audio_capsule(&self.audio);
         let audio_playing = self.audio.playing && !self.audio.muted;
         let audio_visual = if audio_playing {
-            let heights = wave_bar_heights(self.wave_phase);
+            let heights = wave_bar_heights(self.wave_t);
             div()
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(2.0))
-                .h(px(14.0))
-                .children(heights.into_iter().map(|h| {
+                .gap(px(1.5))
+                .h(px(15.0))
+                .children(heights.into_iter().enumerate().map(|(i, h)| {
+                    let color = if i == 0 || i == 4 {
+                        okami_ui::with_alpha(p.accent, 0.72)
+                    } else {
+                        p.accent.into()
+                    };
                     div()
                         .w(px(2.0))
                         .h(px(h))
                         .rounded_full()
-                        .bg(p.accent)
+                        .bg(color)
                 }))
                 .into_any_element()
         } else {
@@ -782,18 +790,20 @@ pub fn run() {
     });
 }
 
-fn wave_bar_heights(phase: u8) -> [f32; 4] {
-    const PATTERNS: [[f32; 4]; 8] = [
-        [4.0, 11.0, 7.0, 5.0],
-        [7.0, 13.0, 10.0, 4.0],
-        [10.0, 8.0, 13.0, 7.0],
-        [6.0, 5.0, 11.0, 12.0],
-        [4.0, 9.0, 6.0, 10.0],
-        [8.0, 12.0, 9.0, 6.0],
-        [11.0, 7.0, 12.0, 5.0],
-        [5.0, 10.0, 8.0, 9.0],
-    ];
-    PATTERNS[(phase as usize) % PATTERNS.len()]
+/// Calcula alturas fluidas (~30 FPS) para 5 barras de waveform com envelope de sino
+/// e sobreposição de duas harmônicas senoidais (movimento orgânico sem saltos).
+fn wave_bar_heights(t: f32) -> [f32; 5] {
+    const ENVELOPE: [f32; 5] = [0.58, 0.86, 1.0, 0.86, 0.58];
+    const PHASE: [f32; 5] = [0.0, 1.15, 2.35, 3.55, 4.75];
+    const FREQ2: [f32; 5] = [1.7, 2.1, 1.45, 2.35, 1.85];
+    let mut out = [3.0f32; 5];
+    for i in 0..5 {
+        let w1 = 0.5 + 0.5 * (t + PHASE[i]).sin();
+        let w2 = 0.5 + 0.5 * (t * FREQ2[i] + PHASE[i] * 0.7).cos();
+        let energy = (0.62 * w1 + 0.38 * w2) * ENVELOPE[i];
+        out[i] = 3.0 + energy * 11.5;
+    }
+    out
 }
 
 fn format_audio_capsule(audio: &AudioState) -> &'static str {
@@ -838,6 +848,8 @@ mod clock_tests {
             assert!(!text.contains("saídas"));
             assert!(!text.contains("mudo"));
         }
-        assert_eq!(wave_bar_heights(0).len(), 4);
+        let bars = wave_bar_heights(0.5);
+        assert_eq!(bars.len(), 5);
+        assert!(bars.iter().all(|&h| (3.0..=15.0).contains(&h)));
     }
 }

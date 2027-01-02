@@ -193,7 +193,11 @@ pub fn play_paper_sfx(force: bool) {
                 return;
             }
             let _ = Command::new("pw-play")
-                .args(["--media-role=event", "--volume=0.35"])
+                .args([
+                    "--media-category=Playback",
+                    "--media-role=event",
+                    "--volume=0.35",
+                ])
                 .arg(&path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())

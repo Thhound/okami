@@ -2765,13 +2765,13 @@ impl ChoView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.text)
-                                            .child("Som ao abrir aplicativos (papel washi)"),
+                                            .child("Som do sistema"),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(11.))
                                             .text_color(p.text_muted)
-                                            .child("Micro-efeito orgânico tipo folha sendo rasgada"),
+                                            .child("Sinal sonoro sutil (papel washi) ao abrir aplicativos"),
                                     ),
                             )
                             .child(
