@@ -119,3 +119,10 @@ O documento previa grade, mas só havia lista e Recentes. Em app_main.rs adicion
   - Em `crates/okami-tana/src/devices.rs`, adicionados `RemoteKind`, `RemoteContext` e `detect_remote_context` (GVfs SFTP/FTP/FTPS, SSHFS e curlftpfs). Em `render_pane`, painéis remotos recebem borda de 2 px (`p.warn` para SSH/SFTP, ciano `#38bdf8` para FTP) e faixa de contexto remoto no topo do painel.
 - Validação e limites — 36 testes unitários do `okami-tana` (incluindo `column_widths_persist_clamp_and_reset` e `detect_remote_context_identifies_gvfs_sftp_and_ftp`), 23 testes de integração `transfers` e ensaio `test-tana-large.sh` com 10.000 arquivos aprovados.
 - Reversão — Restaurar `okami` do backup mais recente gerado pelo `integrations/install.sh`.
+
+## 02/01/2027 · Wave 3 · Modularização inicial de `app_main.rs` · implementada e validada
+
+- Contexto e motivo — Reduzir o monólito `crates/okami-tana/src/app_main.rs` (11.480 linhas) sem alterar comportamento nem regredir recursos críticos.
+- Decisão e alteração — Extraídos `crates/okami-tana/src/ui_views.rs` (1.065 linhas), `ui_menus.rs` (1.532 linhas) e `ui_modals.rs` (1.784 linhas), reduzindo `app_main.rs` para 7.126 linhas (-4.354 linhas / -37,9%). Preservados integralmente o redimensionamento persistente de colunas (`column_widths`) e o destaque visual de sessões remotas SSH/SFTP/FTP (`detect_remote_context`).
+- Validação e limites — `cargo test -p okami-tana --locked` aprovado com 0 avisos (36 unitários + 8 `batch_rename` + 23 `transfers`, 1 ignorado em `cross_volume`).
+- Reversão — Restaurar `okami` do backup gerado pelo `integrations/install.sh` ou reverter o commit da Wave 3.

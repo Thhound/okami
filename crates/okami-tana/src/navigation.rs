@@ -147,6 +147,15 @@ impl TanaView {
                                             pane.cursor_idx.filter(|i| *i < pane.rows.len())
                                         }
                                     });
+                                if let Some(target) = pane.reveal.take() {
+                                    if let Some(i) = pane.rows.iter().position(|r| r.entry.path == target) {
+                                        pane.clear_selection();
+                                        pane.selected.insert(target);
+                                        pane.cursor_idx = Some(i);
+                                        pane.anchor_idx = Some(i);
+                                        pane.scroll.scroll_to_item(i / view.grid_columns[pane_idx], ScrollStrategy::Nearest);
+                                    }
+                                }
                                 if let InputMode::Rename {
                                     pane: target_pane,
                                     target,
@@ -332,6 +341,9 @@ impl TanaView {
         dest: PaneLocation,
         cx: &mut Context<Self>,
     ) {
+        self.panes[pane_idx].zip_request = None;
+        self.panes[pane_idx].reveal = None;
+        self.panes[pane_idx].zip_view = None;
         self.hover_preview = None;
         if self.panes[pane_idx].location == dest {
             self.refresh_pane(pane_idx, cx);
@@ -354,6 +366,9 @@ impl TanaView {
     }
 
     pub(super) fn go_back(&mut self, pane_idx: usize, cx: &mut Context<Self>) {
+        self.panes[pane_idx].zip_request = None;
+        self.panes[pane_idx].reveal = None;
+        if self.zip_up(pane_idx, cx) { return; }
         self.hover_preview = None;
         if let Some(prev) = self.panes[pane_idx].back_stack.pop() {
             let cur = self.panes[pane_idx].location.clone();
@@ -366,6 +381,9 @@ impl TanaView {
     }
 
     pub(super) fn go_forward(&mut self, pane_idx: usize, cx: &mut Context<Self>) {
+        self.panes[pane_idx].zip_request = None;
+        self.panes[pane_idx].reveal = None;
+        if self.zip_up(pane_idx, cx) { return; }
         self.hover_preview = None;
         if let Some(next) = self.panes[pane_idx].forward_stack.pop() {
             let cur = self.panes[pane_idx].location.clone();
@@ -378,6 +396,9 @@ impl TanaView {
     }
 
     pub(super) fn go_up(&mut self, pane_idx: usize, cx: &mut Context<Self>) {
+        self.panes[pane_idx].zip_request = None;
+        self.panes[pane_idx].reveal = None;
+        if self.zip_up(pane_idx, cx) { return; }
         let Some(cur) = self.panes[pane_idx].current_dir().cloned() else {
             return;
         };

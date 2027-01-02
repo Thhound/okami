@@ -137,6 +137,7 @@ fn compute_viewport_layout(
 
 #[derive(Clone, Debug)]
 enum DragState {
+    Crop,
     Pan {
         start_win_x: f32,
         start_win_y: f32,
@@ -152,6 +153,14 @@ enum DragState {
         points: Vec<(f32, f32)>,
         last_preview: Instant,
     },
+}
+
+struct CropSnapshot {
+    base: Arc<RgbaImage>,
+    rotation: u8,
+    annotations: Vec<Annotation>,
+    redo: Vec<Annotation>,
+    dirty: bool,
 }
 
 struct MiruView {
@@ -172,7 +181,10 @@ struct MiruView {
     file_size: u64,
     load_error: Option<String>,
 
-    base_rgba: Option<RgbaImage>,
+    base_rgba: Option<Arc<RgbaImage>>,
+    crop: Option<canvas_ops::CropSelection>,
+    crop_history: Vec<CropSnapshot>,
+    crop_dirty: bool,
     baked_rgba: Option<RgbaImage>,
     render_img: Option<Arc<RenderImage>>,
     rotation_90: u8,
@@ -250,6 +262,9 @@ impl MiruView {
             file_size: 0,
             load_error: None,
             base_rgba: None,
+            crop: None,
+            crop_history: Vec::new(),
+            crop_dirty: false,
             baked_rgba: None,
             render_img: None,
             rotation_90: 0,
@@ -415,6 +430,7 @@ impl MiruView {
         } else if path.is_file() {
             self.load_current_file(path.to_path_buf(), window, cx);
         } else {
+            self.reset_crop_history();
             self.current_path = None;
             self.base_rgba = None;
             self.baked_rgba = None;
@@ -427,8 +443,10 @@ impl MiruView {
 
     fn load_current_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_trash_confirm();
-        self.neighbor_cache.retain_window(&self.siblings, self.current_idx);
+        self.neighbor_cache
+            .retain_window(&self.siblings, self.current_idx);
         self.current_path = Some(path.clone());
+        self.reset_crop_history();
         self.rotation_90 = 0;
         self.annotations.clear();
         self.redo_stack.clear();
@@ -449,7 +467,7 @@ impl MiruView {
             self.decode_task = None;
             self.file_size = cached_sz;
             self.load_error = None;
-            self.base_rgba = Some(cached_rgba);
+            self.base_rgba = Some(Arc::new(cached_rgba));
             self.rebake_image(window);
             cx.notify();
             return;
@@ -476,7 +494,7 @@ impl MiruView {
                         view.load_error = None;
                         view.neighbor_cache.insert(path.clone(), rgba.clone(), sz);
                         view.neighbor_cache.retain_window(&view.siblings, view.current_idx);
-                        view.base_rgba = Some(rgba);
+                        view.base_rgba = Some(Arc::new(rgba));
                         view.rebake_image(window);
                     }
                     Err(e) => view.load_error = Some(e),
@@ -531,7 +549,7 @@ impl MiruView {
             f32::from(win_sz.height),
             iw,
             ih,
-            self.annotate_mode,
+            self.annotate_mode && self.crop.is_none(),
             self.fit_mode,
             self.zoom,
             self.pan_x,
@@ -694,8 +712,74 @@ impl MiruView {
         cx.notify();
     }
 
+    fn reset_crop_history(&mut self) {
+        self.crop = None;
+        self.crop_history.clear();
+        self.crop_dirty = false;
+    }
+
+    fn start_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.baked_rgba.is_none() {
+            return;
+        }
+        self.cancel_trash_confirm();
+        self.drag = None;
+        if self.live_annotation.take().is_some() {
+            self.refresh_live_preview(window);
+        }
+        self.crop = Some(Default::default());
+        cx.notify();
+    }
+
+    fn cancel_crop(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.crop = None;
+        self.drag = None;
+        cx.notify();
+    }
+
+    fn apply_crop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(selection), Some(image), Some(base)) =
+            (self.crop, &self.baked_rgba, &self.base_rgba)
+        else {
+            return;
+        };
+        let Some(cropped) = canvas_ops::crop_rgba_region(image, selection) else {
+            self.set_toast("Selecione pelo menos 8 × 8 px", true, cx);
+            return;
+        };
+        // Keep the latest undo even when one image alone exceeds the byte budget.
+        while !self.crop_history.is_empty()
+            && (self.crop_history.len() >= 5
+                || self
+                    .crop_history
+                    .iter()
+                    .map(|item| item.base.as_raw().len())
+                    .sum::<usize>()
+                    + base.as_raw().len()
+                    > 128 * 1024 * 1024)
+        {
+            self.crop_history.remove(0);
+        }
+        self.crop_history.push(CropSnapshot {
+            base: base.clone(),
+            rotation: self.rotation_90,
+            annotations: std::mem::take(&mut self.annotations),
+            redo: std::mem::take(&mut self.redo_stack),
+            dirty: self.crop_dirty,
+        });
+        self.base_rgba = Some(Arc::new(cropped));
+        self.rotation_90 = 0;
+        self.crop_dirty = true;
+        self.cancel_crop(window, cx);
+        self.rebake_image(window);
+        self.zoom_fit(cx);
+    }
+
     fn undo_annotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_trash_confirm();
+        if self.crop.is_some() {
+            self.cancel_crop(window, cx);
+        }
         if let Some(popped) = self.annotations.pop() {
             self.redo_stack.push(popped);
             self.rebake_image(window);
@@ -705,6 +789,17 @@ impl MiruView {
             } else {
                 self.set_toast(format!("Desfeito (restam {left})"), false, cx);
             }
+        } else if let Some(snapshot) = self.crop_history.pop() {
+            self.drag = None;
+            self.live_annotation = None;
+            self.base_rgba = Some(snapshot.base);
+            self.annotations = snapshot.annotations;
+            self.redo_stack = snapshot.redo;
+            self.rotation_90 = snapshot.rotation;
+            self.crop_dirty = snapshot.dirty;
+            self.rebake_image(window);
+            self.zoom_fit(cx);
+            self.set_toast("Recorte desfeito", false, cx);
         }
     }
 
@@ -786,6 +881,11 @@ impl MiruView {
                     Ok(()) => {
                         if self.current_path.as_ref() == Some(&target) {
                             self.file_size = len;
+                            self.crop_dirty = false;
+                            for snapshot in &mut self.crop_history {
+                                snapshot.dirty = true;
+                            }
+                            self.neighbor_cache.clear();
                         }
                         if self.settings.auto_copy {
                             if let Ok(png_bytes) = encode_png(img) {
@@ -818,7 +918,9 @@ impl MiruView {
         self.live_annotation = None;
 
         if let Some(img) = &self.baked_rgba {
-            if self.screenshot_mode && (!self.annotations.is_empty() || self.rotation_90 != 0) {
+            if self.screenshot_mode
+                && (self.crop_dirty || !self.annotations.is_empty() || self.rotation_90 != 0)
+            {
                 if let Some(target) = self.compute_save_target(true) {
                     let ext = target
                         .extension()
@@ -893,6 +995,7 @@ impl MiruView {
                     self.siblings.remove(self.current_idx);
                 }
                 if self.siblings.is_empty() {
+                    self.reset_crop_history();
                     self.current_path = None;
                     self.base_rgba = None;
                     self.baked_rgba = None;
@@ -966,6 +1069,15 @@ impl MiruView {
         let Some(drag) = self.drag.take() else {
             return;
         };
+        if matches!(drag, DragState::Crop) {
+            if let Some(end) = end_wx_wy.and_then(|(x, y)| self.win_to_img_coords(window, x, y))
+                && let Some(selection) = &mut self.crop
+            {
+                selection.end = end;
+                cx.notify();
+            }
+            return;
+        }
         if let DragState::Draw {
             tool,
             start_x,
@@ -1018,6 +1130,17 @@ impl MiruView {
         }
         let wx = f32::from(ev.position.x);
         let wy = f32::from(ev.position.y);
+
+        if self.crop.is_some() && ev.button == MouseButton::Left {
+            if self.is_inside_image(window, wx, wy)
+                && let Some(start) = self.win_to_img_coords(window, wx, wy)
+            {
+                self.crop = Some(canvas_ops::CropSelection { start, end: start });
+                self.drag = Some(DragState::Crop);
+                cx.notify();
+            }
+            return;
+        }
 
         // Middle mouse or Pan tool always pans
         if ev.button == MouseButton::Middle
@@ -1074,7 +1197,9 @@ impl MiruView {
         // CRITICAL: if the mouse button was released outside the window or no longer matches
         // the active drag button, finalize the drag immediately so it can NEVER get stuck!
         let still_held = match cur_drag {
-            DragState::Draw { .. } => ev.pressed_button == Some(MouseButton::Left),
+            DragState::Crop | DragState::Draw { .. } => {
+                ev.pressed_button == Some(MouseButton::Left)
+            }
             DragState::Pan { .. } => matches!(
                 ev.pressed_button,
                 Some(MouseButton::Left) | Some(MouseButton::Middle)
@@ -1092,6 +1217,15 @@ impl MiruView {
         let wy = f32::from(ev.position.y);
 
         match drag {
+            DragState::Crop => {
+                if let Some(end) = self.win_to_img_coords(window, wx, wy)
+                    && let Some(selection) = &mut self.crop
+                {
+                    selection.end = end;
+                    cx.notify();
+                }
+                self.drag = Some(drag);
+            }
             DragState::Pan {
                 start_win_x,
                 start_win_y,
@@ -1174,6 +1308,15 @@ impl MiruView {
         let ctrl = ev.keystroke.modifiers.control;
         let shift = ev.keystroke.modifiers.shift;
 
+        if self.crop.is_some() && !self.settings_open {
+            match key {
+                "escape" => self.cancel_crop(window, cx),
+                "enter" | "kp_enter" => self.apply_crop(window, cx),
+                "z" if ctrl && !shift => self.undo_annotation(window, cx),
+                _ => {}
+            }
+            return;
+        }
         if key == "escape" {
             if self.settings_open {
                 self.settings_open = false;
@@ -1229,6 +1372,7 @@ impl MiruView {
             "+" | "=" => self.zoom_by(1.2, window, cx),
             "-" => self.zoom_by(1.0 / 1.2, window, cx),
             "0" | "f" => self.zoom_fit(cx),
+            "c" if !ctrl => self.start_crop(window, cx),
             "r" => self.rotate_90(window, cx),
             "a" => self.toggle_annotate(cx),
             "w" if !self.screenshot_mode => self.set_wallpaper_action(cx),
@@ -1337,12 +1481,15 @@ impl MiruView {
     }
     fn render_top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.palette;
-        let fname = self
+        let mut fname = self
             .current_path
             .as_ref()
             .and_then(|pt| pt.file_name())
             .map(|s| s.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Sem imagem".into());
+        if self.crop_dirty {
+            fname.push_str(" •");
+        }
         let counter = if self.siblings.len() > 1 {
             format!("{} / {}", self.current_idx + 1, self.siblings.len())
         } else {
@@ -1412,7 +1559,30 @@ impl MiruView {
             .child(self.action("region", "󰩭 Seleção", false, cx, |v, w, c| {
                 v.trigger_capture(CaptureMode::Region, w, c)
             }));
-        if has_img {
+        if let Some(selection) = self.crop {
+            let (_, _, w, h) = selection.bounds(self.image_dims().unwrap_or_default());
+            tools = div()
+                .id("crop-tools")
+                .flex()
+                .items_center()
+                .gap_2()
+                .py_1()
+                .child(self.action("apply-crop", "Aplicar (Enter)", true, cx, Self::apply_crop))
+                .child(self.action(
+                    "cancel-crop",
+                    "Cancelar (Esc)",
+                    false,
+                    cx,
+                    Self::cancel_crop,
+                ))
+                .child(div().text_color(p.text_muted).text_size(px(12.)).child(
+                    if w == 0 || h == 0 {
+                        "Arraste sobre a imagem".to_string()
+                    } else {
+                        format!("{w} × {h} px")
+                    },
+                ));
+        } else if has_img {
             tools = tools
                 .child(div().flex_1())
                 .child(self.action("out", "−", false, cx, |v, w, c| v.zoom_by(1. / 1.2, w, c)))
@@ -1423,6 +1593,7 @@ impl MiruView {
                 )
                 .child(self.action("in", "+", false, cx, |v, w, c| v.zoom_by(1.2, w, c)))
                 .child(div().flex_1())
+                .child(self.action("crop", "Recortar", false, cx, Self::start_crop))
                 .child(self.action("rotate", "󰑖 Girar", false, cx, Self::rotate_90))
                 .child(self.action(
                     "annotate",
@@ -1496,6 +1667,7 @@ impl MiruView {
             DrawColor::Yellow,
         ];
         let has_anns = !self.annotations.is_empty();
+        let can_undo = has_anns || !self.crop_history.is_empty();
         let has_redo = !self.redo_stack.is_empty();
         let is_pixelate = self.active_tool == ToolKind::Pixelate;
         let stroke_prefix = if is_pixelate { "Bloco" } else { "Traço" };
@@ -1648,9 +1820,9 @@ impl MiruView {
                             .border_1()
                             .border_color(p.border_subtle)
                             .text_size(okami_ui::typeface::text_px(10.5))
-                            .text_color(if has_anns { p.text } else { p.text_muted })
+                            .text_color(if can_undo { p.text } else { p.text_muted })
                             .whitespace_nowrap()
-                            .when(has_anns, |d| {
+                            .when(can_undo, |d| {
                                 d.cursor_pointer()
                                     .hover(move |s| s.bg(p.hover).border_color(p.border))
                             })
@@ -1762,7 +1934,7 @@ impl MiruView {
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, w, cx| {
                 this.handle_scroll(ev, w, cx);
             }))
-            .when_some(layout.zip(render_img), |d, (ly, rimg)| {
+            .when_some(layout.as_ref().zip(render_img), |d, (ly, rimg)| {
                 d.child(
                     div()
                         .absolute()
@@ -1776,6 +1948,35 @@ impl MiruView {
                         .child(img(rimg).w(px(ly.disp_w)).h(px(ly.disp_h))),
                 )
             })
+            .when_some(
+                layout.zip(self.crop).zip(self.image_dims()),
+                |d, ((ly, selection), dims)| {
+                    let (x, y, w, h) = selection.bounds(dims);
+                    if w == 0 || h == 0 {
+                        return d;
+                    }
+                    let (x, y, w, h) = (
+                        x as f32 * ly.scale,
+                        y as f32 * ly.scale,
+                        w as f32 * ly.scale,
+                        h as f32 * ly.scale,
+                    );
+                    let rect = |left: f32, top: f32, width: f32, height: f32| {
+                        div()
+                            .absolute()
+                            .left(px(ly.rel_x + left))
+                            .top(px(ly.rel_y + top))
+                            .w(px(width.max(0.)))
+                            .h(px(height.max(0.)))
+                    };
+                    let shade = rgba(0x00000066);
+                    d.child(rect(0., 0., ly.disp_w, y).bg(shade))
+                        .child(rect(0., y + h, ly.disp_w, ly.disp_h - y - h).bg(shade))
+                        .child(rect(0., y, x, h).bg(shade))
+                        .child(rect(x + w, y, ly.disp_w - x - w, h).bg(shade))
+                        .child(rect(x, y, w, h).border(px(1.5)).border_color(p.accent))
+                },
+            )
             .when(self.render_img.is_none(), |d| {
                 let msg = err.unwrap_or_else(|| {
                     "Ctrl+O para abrir uma imagem ou escolha Tela ou Seleção.".into()
@@ -1851,7 +2052,7 @@ impl MiruView {
             )
         } else {
             (
-                "←/→ navegar · Scroll zoom · R girar · A anotar · W fundo · Esc sair".into(),
+                "←/→ navegar · Scroll zoom · R girar · C recortar · A anotar · W fundo · Esc sair".into(),
                 p.text_muted,
                 false,
             )
@@ -2500,7 +2701,7 @@ impl Render for MiruView {
         self.sync_palette();
         let p = self.palette;
         let top = self.render_top_bar(window, cx);
-        let ann = if self.annotate_mode {
+        let ann = if self.annotate_mode && self.crop.is_none() {
             Some(self.render_annotate_bar(cx))
         } else {
             None

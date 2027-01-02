@@ -124,3 +124,12 @@ Na tela de áudio, conferi a geometria de 150 capturas em Sway isolado, combinan
 - Decisão e alteração — Em `crates/okami-cho/src/packages.rs`, adicionados `PackageBackend` e `PacmanBackend`. Em `crates/okami-cho/src/network.rs`, adicionada `redact_credentials` com teste `logs_and_errors_never_leak_wifi_password`.
 - Validação e limites — 28 testes unitários do `okami-cho` passaram na suíte completa do workspace.
 - Reversão — Restaurar `okami` do backup mais recente gerado pelo `integrations/install.sh`.
+
+## 01/01/2027 · Reforma editorial · implementação em andamento
+
+- Referência — [Reforma do Okami · Wave 2](../log-reforma-okami.md).
+- Planejamento e motivo — Facilitar a leitura dos ajustes e distinguir alterações em rascunho usando os recursos compartilhados de `okami-theme` e `okami-ui`.
+- Comportamento observado — A coleta síncrona de dados de `/proc` durante a renderização pode atrasar a interface. O impacto em tempo de quadro ainda não foi medido.
+- Implementação — Em `crates/okami-cho/src/`, a revisão de `app_main.rs`, `board.rs`, `helpers.rs` e `theme.rs` abrange a coluna única centralizada, listas agrupadas, resposta ao ponteiro e ao foco, filete Hanko de rascunho, galeria editorial e retirada das leituras síncronas de `/proc` de `render()`.
+- Validação e limites — Os 6 testes de `okami-theme` passaram na Wave 1. A integração visual do Cho ainda aguarda validação.
+- Pendências e reversão — Compilar, instalar e conferir os estados interativos e a coleta de dados. Para reverter, restaurar o executável `okami` do backup anterior à reforma gerado por `integrations/install.sh` e reabrir o Cho.

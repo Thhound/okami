@@ -1,6 +1,7 @@
 //! Núcleo do Okami Tana (gerenciador de arquivos da suíte Okami).
 //! Módulos headless públicos testáveis isoladamente via `cargo test --lib`.
 
+mod archive_browser;
 pub mod batch_rename;
 pub mod config;
 pub mod devices;

@@ -80,3 +80,19 @@ O Persepolis registrou o menu via StatusNotifierWatcher em sessão isolada. O me
 - Decisão e alteração — Adicionada cobertura de teste `prune_dead_owner_removes_ghost_sni_items` em `crates/okami-obi/src/tray.rs`.
 - Validação e limites — 10 testes unitários do `okami-obi` passaram na suíte completa do workspace.
 - Reversão — Restaurar `okami` do backup mais recente gerado pelo `integrations/install.sh` e reiniciar a barra.
+
+## 01/01/2027 · Correção do clique direito na bandeja após atualização do binário · implementada e validada
+
+- Contexto e motivo — Após substituir `/home/hound1/.local/bin/okami` sem reiniciar o `obi`, `/proc/self/exe` passava a apontar para `.../okami (deleted)` e `TrayAction::Context` falhava silenciosamente ao tentar abrir o menu de contexto (`obi --tray-menu`) nos ícones da bandeja.
+- Decisão e alteração — Adicionados `resolve_okami_exe()` (que remove o sufixo ` (deleted)` de `current_exe()` e cai para `~/.local/bin/okami`) e `try_spawn_detached()` em `crates/okami-obi/src/services.rs`; atualizados `crates/okami-obi/src/tray.rs` (com fallback para `ContextMenu` via D-Bus se o spawn falhar) e `crates/okami-obi/src/app_main.rs`.
+- Validação e limites — 11 testes unitários do `okami-obi` aprovados (incluindo `clean_deleted_exe_path_strips_linux_deleted_suffix`); binário `release` instalado e processo `obi` reiniciado na sessão.
+- Reversão — Restaurar `okami` do backup gerado pelo `integrations/install.sh` e reiniciar a barra.
+
+## 01/01/2027 · Reforma da barra · integração em andamento
+
+- Referência — [Reforma do Okami · Waves 1 e 2](../log-reforma-okami.md).
+- Planejamento e motivo — Preservar o menu da bandeja durante atualizações e recarregar a configuração sem reiniciar a barra.
+- Comportamento observado — Após substituir o binário, o destino de `/proc/self/exe` podia terminar em ` (deleted)`. Esse caminho inválido impedia a abertura do menu pelo clique direito.
+- Implementação — A Wave 1 corrigiu a resolução do executável com `resolve_okami_exe()` em `crates/okami-obi/src/services.rs` e acrescentou a alternativa por D-Bus em `tray.rs`. A Wave 2 integra `app_main.rs` ao observador `inotify` de `crates/okami-core/src/config_watch.rs`.
+- Validação e limites — Na Wave 1, passaram 11 testes de `okami-obi` e 15 de `okami-core`. A instalação registrada na entrada anterior cobre a correção da bandeja. A recarga integrada ainda aguarda validação na sessão.
+- Pendências e reversão — Compilar e instalar a Wave 2, salvar a configuração com a barra ativa e repetir o clique direito após substituir o binário. Para reverter, restaurar o executável `okami` do backup anterior à reforma gerado por `integrations/install.sh` e reiniciar o Obi.

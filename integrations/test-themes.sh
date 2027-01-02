@@ -8,10 +8,10 @@ unset HYPRLAND_INSTANCE_SIGNATURE WAYLAND_DISPLAY DISPLAY
 mkdir -p "$HOME/.config/okami" "$root/bin"
 ln -s /usr/bin/true "$root/bin/hyprctl"
 export PATH="$root/bin:$PATH"
-themes=(acid riot catppuccin gruvbox nord dracula tokyonight rosepine onedark solarized kanagawa nightfox ayu githubdark latte)
+themes=(washi sumi latte catppuccin tokyonight gruvbox nord rosepine kanagawa dracula)
 apps=(cho fumi hibiki koma mado miru myaku obi suzu tana)
 catalog=$("$bin" theme)
-[[ $(grep -Ec '\[(escuro|claro )\]' <<<"$catalog") == 15 ]]
+[[ $(grep -Ec '\[(escuro|claro )\]' <<<"$catalog") == 10 ]]
 for id in "${themes[@]}"; do
     "$bin" theme "$id" >/dev/null
     catalog=$("$bin" theme)
@@ -19,9 +19,9 @@ for id in "${themes[@]}"; do
     [[ $(grep -Ec -- "-> +$id +\\(global\\)" <<<"$catalog") == 10 ]]
 done
 for app in "${apps[@]}"; do
-    "$bin" theme riot --app "$app" >/dev/null
-    grep -Eq "^ +$app +-> +riot +\\(override\\)" <<<"$("$bin" theme)"
+    "$bin" theme washi --app "$app" >/dev/null
+    grep -Eq "^ +$app +-> +washi +\\(override\\)" <<<"$("$bin" theme)"
     "$bin" theme global --app "$app" >/dev/null
-    grep -Eq "^ +$app +-> +latte +\\(global\\)" <<<"$("$bin" theme)"
+    grep -Eq "^ +$app +-> +dracula +\\(global\\)" <<<"$("$bin" theme)"
 done
-echo '15 temas e 10 aplicativos OK'
+echo '10 temas e 10 aplicativos OK'

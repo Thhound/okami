@@ -75,3 +75,10 @@ Com um núcleo sob carga sustentada e prioridade reduzida, a interface mostrou o
 - Decisão e alteração — Em `crates/okami-myaku/src/system.rs`, extraídas `parse_proc_stat_start_time`, `parse_meminfo` e `find_gpu_dir_in`, com quatro novos testes unitários (incluindo processo descartável real para validar recusa de `start_time` divergente).
 - Validação e limites — 23 testes unitários do `okami-myaku` passaram (1 ignorado por exigir núcleo sob carga). Desacoplamento de consultas do Hyprland para `WmBackend` permanece para a etapa de arquitetura.
 - Reversão — Restaurar o executável `okami` do backup mais recente gerado pelo `integrations/install.sh`.
+
+## 02/01/2027 · Wave 3 · Modularização de `app_main.rs` · implementada e validada
+
+- Contexto e motivo — Reduzir o monólito `crates/okami-myaku/src/app_main.rs` (4.131 linhas) em submódulos coesos sem alterar comportamento nem a API pública.
+- Decisão e alteração — Extraídos `src/app_main/charts.rs`, `src/app_main/process_table.rs` e `src/app_main/tabs.rs`, reduzindo `app_main.rs` para 1.708 linhas (-59%).
+- Validação e limites — `cargo test -p okami-myaku --locked` aprovado (23 passed, 1 ignored, 0 failed, 0 avisos).
+- Reversão — Restaurar `okami` do backup gerado pelo `integrations/install.sh` ou reverter o commit da Wave 3.

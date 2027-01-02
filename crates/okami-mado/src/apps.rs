@@ -91,6 +91,7 @@ pub struct AppEntry {
     pub terminal: bool,
     pub category: AppCategory,
     pub icon: &'static str,
+    pub desktop_icon: DesktopIcon,
     pub keywords: String,
 }
 
@@ -235,7 +236,7 @@ pub fn scan_desktop_apps(overrides: &HashMap<String, String>) -> Vec<AppEntry> {
         }else{
             let command=match key{"obi"|"hibiki"|"mado"=>"cho --tab sistema".to_string(),"suzu"=>"suzu --toggle".into(),_=>key.to_string()};
             let category=overrides.get(&id).and_then(|s|AppCategory::from_key(s)).unwrap_or(AppCategory::Okami);
-            apps.push(AppEntry{id,name:key.to_string(),generic:app.role_pt().into(),comment:app.role_pt().into(),exec:command,working_dir:None,terminal:false,category,icon:"",keywords:"okami".into()});
+            apps.push(AppEntry{id,name:key.to_string(),generic:app.role_pt().into(),comment:app.role_pt().into(),exec:command,working_dir:None,terminal:false,category,desktop_icon:Default::default(),icon:"",keywords:"okami".into()});
         }
     }
     apps.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -276,12 +277,56 @@ fn scan_desktop_apps_in_dirs(
     apps
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct DesktopIcon {
+    name: String,
+    path: std::sync::OnceLock<Option<PathBuf>>,
+}
+
+impl DesktopIcon {
+    pub fn path(&self) -> Option<&PathBuf> {
+        self.path.get_or_init(|| desktop_icon(&self.name)).as_ref()
+    }
+}
+
+#[test]
+fn desktop_icon_accepts_existing_absolute_paths_only() {
+    let path = std::env::current_exe().unwrap();
+    assert_eq!(desktop_icon(path.to_str().unwrap()), Some(path.clone()));
+    assert!(desktop_icon(path.join("missing.png").to_str().unwrap()).is_none());
+    assert!(desktop_icon("../missing").is_none());
+}
+
+fn desktop_icon(name: &str) -> Option<PathBuf> {
+    let path = Path::new(name);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_owned());
+    }
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    for dir in desktop_app_dirs() {
+        let base = dir.parent()?;
+        for subdir in ["icons/hicolor/32x32/apps", "icons/hicolor/48x48/apps",
+                       "icons/hicolor/64x64/apps", "icons/hicolor/128x128/apps",
+                       "icons/hicolor/scalable/apps", "pixmaps"] {
+            let ext = if subdir.contains("scalable") { "svg" } else { "png" };
+            let candidate = base.join(subdir).join(format!("{name}.{ext}"));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 fn parse_desktop_file(path: &Path, id: &str) -> Option<AppEntry> {
     let raw = fs::read_to_string(path).ok()?;
     let mut in_main = false;
     let mut entry_type = String::new();
     let mut name = String::new();
     let mut name_pt = String::new();
+    let mut icon_name = "";
     let mut generic = String::new();
     let mut comment = String::new();
     let mut exec = String::new();
@@ -313,6 +358,7 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<AppEntry> {
         let k = k.trim();
         let v = v.trim();
         match k {
+            "Icon" => icon_name = v,
             "Type" => entry_type = v.to_string(),
             "Name" => name = v.to_string(),
             "Name[pt_BR]" | "Name[pt]" if name_pt.is_empty() => name_pt = v.to_string(),
@@ -373,6 +419,7 @@ fn parse_desktop_file(path: &Path, id: &str) -> Option<AppEntry> {
         terminal,
         category,
         icon,
+        desktop_icon: DesktopIcon { name: icon_name.into(), ..Default::default() },
         keywords,
     })
 }
@@ -1003,6 +1050,7 @@ mod tests {
             working_dir: None,
             terminal: false,
             category: AppCategory::Internet,
+            desktop_icon: Default::default(),
             icon: "󰙯",
             keywords: "chat voz".into(),
         };

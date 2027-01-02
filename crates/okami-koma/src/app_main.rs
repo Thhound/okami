@@ -25,6 +25,7 @@ use crate::theme::Palette;
 
 const PANEL_W: f32 = 372.0;
 const PANEL_H: f32 = 684.0;
+const POPUP_BG_ALPHA: f32 = 0.95;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum KomaTab {
@@ -359,8 +360,6 @@ impl KomaView {
 
     fn render_nav(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let surf_bg = okami_ui::translucent_surface(&p);
-        let border_c = okami_ui::translucent_border(&p);
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         let suzu_toggle = format!("{home}/.local/bin/suzu");
         let suzu_dnd = suzu_toggle.clone();
@@ -411,24 +410,13 @@ impl KomaView {
                             .cursor_pointer()
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(99.0))
-                            .border_1()
-                            .border_color(if self.metrics.dnd_active {
-                                p.danger.into()
-                            } else {
-                                border_c
-                            })
-                            .bg(if self.metrics.dnd_active {
-                                p.danger_bg.into()
-                            } else {
-                                surf_bg
-                            })
+                            .rounded(px(5.0))
                             .text_color(if self.metrics.dnd_active {
                                 p.danger
                             } else {
-                                p.text
+                                p.text_muted
                             })
-                            .hover(move |s| s.bg(p.hover).border_color(p.border))
+                            .hover(move |s| s.bg(p.hover))
                             .text_size(okami_ui::typeface::text_px(11.0))
                             .child(notif_lbl),
                     )
@@ -451,28 +439,13 @@ impl KomaView {
                             .cursor_pointer()
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(99.0))
-                            .border_1()
-                            .border_color(if self.metrics.coffee_active {
-                                p.accent.into()
-                            } else {
-                                border_c
-                            })
-                            .bg(if self.metrics.coffee_active {
-                                p.accent.into()
-                            } else {
-                                surf_bg
-                            })
+                            .rounded(px(5.0))
                             .text_color(if self.metrics.coffee_active {
-                                p.accent_fg
+                                p.accent
                             } else {
                                 p.text_muted
                             })
-                            .when(!self.metrics.coffee_active, |el| {
-                                el.hover(move |s| {
-                                    s.bg(p.hover).border_color(p.border).text_color(p.text)
-                                })
-                            })
+                            .hover(move |s| s.bg(p.hover))
                             .text_size(okami_ui::typeface::text_px(11.0))
                             .child("󰅶"),
                     )
@@ -486,28 +459,13 @@ impl KomaView {
                             .cursor_pointer()
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(99.0))
-                            .border_1()
-                            .border_color(if self.settings_open {
-                                p.accent.into()
-                            } else {
-                                border_c
-                            })
-                            .bg(if self.settings_open {
-                                p.accent.into()
-                            } else {
-                                surf_bg
-                            })
+                            .rounded(px(5.0))
                             .text_color(if self.settings_open {
-                                p.accent_fg
+                                p.accent
                             } else {
                                 p.text_muted
                             })
-                            .when(!self.settings_open, |el| {
-                                el.hover(move |s| {
-                                    s.bg(p.hover).border_color(p.border).text_color(p.text)
-                                })
-                            })
+                            .hover(move |s| s.bg(p.hover))
                             .text_size(okami_ui::typeface::text_px(11.0))
                             .child("⚙"),
                     )
@@ -520,11 +478,8 @@ impl KomaView {
                             .cursor_pointer()
                             .px(px(8.0))
                             .py(px(3.0))
-                            .rounded(px(99.0))
-                            .border_1()
-                            .border_color(border_c)
-                            .bg(surf_bg)
-                            .hover(move |s| s.bg(p.hover).border_color(p.border).text_color(p.text))
+                            .rounded(px(5.0))
+                            .hover(move |s| s.bg(p.hover).text_color(p.text))
                             .text_size(okami_ui::typeface::text_px(11.0))
                             .text_color(p.text_muted)
                             .child("✕"),
@@ -533,28 +488,31 @@ impl KomaView {
 
         let mut tabs = div()
             .w_full()
-            .p(px(3.0))
-            .bg(surf_bg)
-            .border_1()
-            .border_color(border_c)
-            .rounded(px(99.0))
+            .h(px(32.0))
+            .p(px(2.5))
+            .bg(p.surface_recessed)
+            .rounded(px(p.radius))
             .flex()
             .items_center()
-            .gap(px(3.0));
+            .gap(px(2.0));
         for (tab, label) in KomaTab::ALL {
             let active = self.active_tab == tab;
             tabs = tabs.child(
                 div()
                     .id(format!("koma-tab-{label}"))
-                    .tab_index(0).min_h(px(40.)).border_1().border_color(rgba(0))
-                    .focus_visible(move |s|s.border_color(if active {p.accent_fg}else{p.accent}))
+                    .tab_index(0)
+                    .h_full()
+                    .border_1()
+                    .border_color(rgba(0))
+                    .focus_visible(move |s| {
+                        s.border_color(if active { p.accent_fg } else { p.accent })
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.switch_tab(tab, cx);
                     }))
                     .cursor_pointer()
                     .flex_1()
-                    .py(px(4.5))
-                    .rounded(px(99.0))
+                    .rounded(px((p.radius - 2.0).max(4.0)))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -582,16 +540,16 @@ impl KomaView {
             .flex_shrink_0()
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(6.0))
             .child(header_row)
             .child(tabs)
     }
 
     fn render_settings_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let card_bg = okami_ui::translucent_bg(&p);
-        let surf_bg = okami_ui::translucent_surface(&p);
-        let border_c = okami_ui::translucent_border(&p);
+        let card_bg = p.surface;
+        let surf_bg = p.surface_alt;
+        let border_c = p.border_subtle;
 
         let mut opts = div().flex().items_center().gap(px(4.0));
         for style in BarStyle::ALL {
@@ -675,9 +633,9 @@ impl KomaView {
 
     fn render_system_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let card_bg = okami_ui::translucent_bg(&p);
-        let surf_bg = okami_ui::translucent_surface(&p);
-        let border_c = okami_ui::translucent_border(&p);
+        let card_bg = p.surface;
+        let surf_bg = p.surface_alt;
+        let border_c = p.border_subtle;
         let m = &self.metrics;
 
         // 1. Clock + Uptime + Date + Weather + Mini Calendar (floating Ardia card)
@@ -1014,8 +972,8 @@ impl KomaView {
 
     fn render_calendar(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let p = self.palette;
-        let surf_bg = okami_ui::translucent_surface(&p);
-        let border_c = okami_ui::translucent_border(&p);
+        let surf_bg = p.surface_alt;
+        let border_c = p.border_subtle;
         let first_wd = first_weekday_of_month(self.cal_year, self.cal_month);
         let n_days = days_in_month(self.cal_year, self.cal_month);
 
@@ -1153,8 +1111,8 @@ impl KomaView {
 
     fn render_disks_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let card_bg = okami_ui::translucent_bg(&p);
-        let border_c = okami_ui::translucent_border(&p);
+        let card_bg = p.surface;
+        let border_c = p.border_subtle;
         let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
         let tana_bin = format!("{home}/.local/bin/tana");
 
@@ -1230,9 +1188,9 @@ impl KomaView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
-        let card_bg = okami_ui::translucent_bg(&p);
-        let surf_bg = okami_ui::translucent_surface(&p);
-        let border_c = okami_ui::translucent_border(&p);
+        let card_bg = p.surface;
+        let surf_bg = p.surface_alt;
+        let border_c = p.border_subtle;
         let icon = if disk.removable { "󱊟" } else { "󰋊" };
 
         let mut parts_col = div().flex().flex_col().gap(px(6.0));
@@ -1534,9 +1492,9 @@ impl KomaView {
 
     fn render_server_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let card_bg = okami_ui::translucent_bg(&p);
-        let surf_bg = okami_ui::translucent_surface(&p);
-        let border_c = okami_ui::translucent_border(&p);
+        let card_bg = p.surface;
+        let surf_bg = p.surface_alt;
+        let border_c = p.border_subtle;
         let srv = &self.config.server;
         let pr = &self.server_probe;
         let ts = &self.tailscale_status;
@@ -2157,8 +2115,8 @@ impl KomaView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = self.palette;
-        let surf_bg = okami_ui::translucent_surface(&p);
-        let border_c = okami_ui::translucent_border(&p);
+        let surf_bg = p.surface_alt;
+        let border_c = p.border_subtle;
         div()
             .flex()
             .items_center()
@@ -2197,8 +2155,8 @@ impl KomaView {
         action: impl Fn(&mut Window) + 'static,
     ) -> impl IntoElement {
         let p = self.palette;
-        let surf_bg = okami_ui::translucent_surface(&p);
-        let border_c = okami_ui::translucent_border(&p);
+        let surf_bg = p.surface;
+        let border_c = p.border_subtle;
         div()
             .id(id)
             .on_click(move |_, window, _| action(window))
@@ -2222,7 +2180,18 @@ impl KomaView {
 
 impl Render for KomaView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.popup_size.fit(window, cx, (PANEL_W,if self.active_tab==KomaTab::Volumes {538.}else{PANEL_H}), (20.,24.));
+        let max_h = window
+            .display(cx)
+            .map(|d| (f32::from(d.bounds().size.height) - 24.0).max(1.0))
+            .unwrap_or(VOLUMES_MAX_H);
+        let preferred_h = if self.active_tab == KomaTab::Volumes {
+            let (groups, items) = self.volume_counts();
+            preferred_volumes_height(groups, items, max_h)
+        } else {
+            PANEL_H
+        };
+        self.popup_size
+            .fit(window, cx, (PANEL_W, preferred_h), (20., 24.));
         self.palette = Palette::manga();
         let p = self.palette;
         let body = match self.active_tab {
@@ -2240,10 +2209,13 @@ impl Render for KomaView {
             .w_full()
             .h_full()
             .p(px(9.0))
-            .bg(rgba(0x00000000))
+            .bg(okami_ui::with_alpha(p.bg, if p.is_dark { POPUP_BG_ALPHA } else { 0.98 }))
+            .border_1()
+            .border_color(p.border)
             .text_color(p.text)
             .font_family(p.font_family)
             .rounded(px(p.card_radius))
+            .shadow(okami_ui::popover_shadow(&p))
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -2377,10 +2349,15 @@ pub fn run() {
         })
         .detach();
 
+        let initial_h = if wants_volumes() {
+            preferred_volumes_height(2, 3, VOLUMES_MAX_H)
+        } else {
+            PANEL_H
+        };
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.0), px(0.0)),
-                size(px(PANEL_W), px(if wants_volumes(){538.}else{PANEL_H})),
+                size(px(PANEL_W), px(initial_h)),
             ))),
             window_background: WindowBackgroundAppearance::Transparent,
             window_decorations: Some(WindowDecorations::Client),

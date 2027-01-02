@@ -19,6 +19,7 @@ pub enum Event {
     Stop,
     Panic,
     SaveConfig,
+    LuaConfig,
     AtomicWrite,
     Watch,
     DirectoryRead,

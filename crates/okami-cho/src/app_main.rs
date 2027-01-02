@@ -175,9 +175,14 @@ struct ChoView {
     monitors: Vec<MonitorInfo>,
     monitors_loaded: bool,
     monitor_boot_saved: bool,
+    expanded_monitors: HashSet<String>,
     display_guard: Option<std::process::Child>,
     pending_revert: Option<PendingDisplayRevert>,
     revert_gen: u64,
+
+    shortcuts: Vec<crate::shortcuts::ShortcutEntry>,
+    capturing_shortcut: Option<String>,
+    tailscale_advanced: bool,
 
     visual: VisualSettings,
     wallpapers: Vec<PathBuf>,
@@ -231,9 +236,14 @@ impl ChoView {
             monitors: Vec::new(),
             monitors_loaded: false,
             monitor_boot_saved: has_monitor_override(),
+            expanded_monitors: HashSet::new(),
             display_guard: None,
             pending_revert: None,
             revert_gen: 0,
+
+            shortcuts: crate::shortcuts::load_shortcuts(),
+            capturing_shortcut: None,
+            tailscale_advanced: false,
 
             visual: VisualSettings::load(),
             wallpapers: Vec::new(),
@@ -713,6 +723,52 @@ impl ChoView {
     ) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
+
+        // 0. Captura de nova combinação de atalho (Remap)
+        if let Some(target_id) = self.capturing_shortcut.clone() {
+            if key == "escape" {
+                self.capturing_shortcut = None;
+                cx.notify();
+                return;
+            }
+            if key == "backspace" || key == "delete" {
+                if let Some(entry) = self.shortcuts.iter_mut().find(|e| e.id == target_id) {
+                    entry.combo.clear();
+                }
+                self.capturing_shortcut = None;
+                match crate::shortcuts::save_shortcuts_and_reload(&self.shortcuts) {
+                    Ok(()) => self.show_toast("Atalho desativado e Hyprland recarregado", true, cx),
+                    Err(e) => self.show_toast(e, false, cx),
+                }
+                return;
+            }
+            if let Some(combo) = crate::shortcuts::keystroke_to_hypr_combo(&event.keystroke) {
+                if let Some(conflict) =
+                    crate::shortcuts::find_conflict(&self.shortcuts, &target_id, &combo)
+                {
+                    let msg = format!(
+                        "Conflito: {combo} já está atribuído a {}",
+                        conflict.label
+                    );
+                    self.capturing_shortcut = None;
+                    self.show_toast(msg, false, cx);
+                    return;
+                }
+                if let Some(entry) = self.shortcuts.iter_mut().find(|e| e.id == target_id) {
+                    entry.combo = combo.clone();
+                }
+                self.capturing_shortcut = None;
+                match crate::shortcuts::save_shortcuts_and_reload(&self.shortcuts) {
+                    Ok(()) => self.show_toast(
+                        format!("✓ Atalho salvo ({combo}) e Hyprland recarregado"),
+                        true,
+                        cx,
+                    ),
+                    Err(e) => self.show_toast(e, false, cx),
+                }
+            }
+            return;
+        }
 
         // 1. Report modal active
         if self.report_modal.is_some() {
@@ -1576,49 +1632,29 @@ impl ChoView {
 
         // 1. PipeWire Tools & Anti-Stutter Quantum Bar
         let cur_min_q = self.audio.min_quantum.as_str();
-        let mut quantum_row = div().flex().items_center().gap(px(5.0));
-        for (val, label) in [
-            (32u32, "32 Padrão"),
-            (512u32, "512 Estável"),
-            (1024u32, "1024 Anti-Stutter"),
-        ] {
+        let quantum_items: Vec<gpui::AnyElement> = [
+            (32u32, "32 · Padrão"),
+            (512u32, "512 · Estável"),
+            (1024u32, "1024 · Anti-Stutter"),
+        ]
+        .into_iter()
+        .map(|(val, label)| {
             let active = cur_min_q == val.to_string();
-            quantum_row = quantum_row.child(
-                div()
-                    .id(format!("pw-minq-{val}"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match set_pipewire_min_quantum(val) {
-                            Ok(m) => {
-                                this.audio.min_quantum = val.to_string();
-                                this.show_toast(m, true, cx);
-                            }
-                            Err(e) => this.show_toast(e, false, cx),
+            okami_ui::widgets::segmented_item(format!("pw-minq-{val}"), label, active, &p.raw)
+                .tab_index(0)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match set_pipewire_min_quantum(val) {
+                        Ok(m) => {
+                            this.audio.min_quantum = val.to_string();
+                            this.show_toast(m, true, cx);
                         }
-                    }))
-                    .tab_index(0)
-                    .min_h(px(40.))
-                    .min_w(px(40.))
-                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(99.0))
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent_fg } else { p.text })
-                    .text_size(okami_ui::typeface::text_px(10.5))
-                    .font_weight(if active {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .when(!active, |el| {
-                        el.hover(move |s| s.bg(p.hover).border_color(p.border))
-                    })
-                    .child(label),
-            );
-        }
+                        Err(e) => this.show_toast(e, false, cx),
+                    }
+                }))
+                .into_any_element()
+        })
+        .collect();
+        let quantum_row = okami_ui::widgets::segmented_group(quantum_items, &p.raw);
 
         let pw_tools = div()
             .w_full()
@@ -1790,7 +1826,7 @@ impl ChoView {
             .map_or(st.volume_pct, |(_, v)| *v)
             .min(limit);
 
-        let mut sink_pills = div().flex().flex_wrap().items_center().gap(px(4.0));
+        let mut sink_pills = div().flex().flex_wrap().items_center().gap(px(6.0));
         for sink in &self.audio.sinks {
             let current = sink.id == st.sink_id;
             let active = self
@@ -1800,7 +1836,7 @@ impl ChoView {
                 .map_or(current, |(_, name)| name == &sink.name);
             let app = st.app_name.clone();
             let sink_name = sink.name.clone();
-            let short_desc = truncate_chars(&sink.description, 24);
+            let short_desc = truncate_chars(&sink.description, 26);
             sink_pills = sink_pills.child(
                 div()
                     .id(format!("st-{idx}-mv-{}", sink.id))
@@ -1815,19 +1851,29 @@ impl ChoView {
                         cx.notify();
                     }))
                     .tab_index(0)
-                    .min_h(px(40.))
-                    .min_w(px(40.))
+                    .h(px(26.))
+                    .px(px(9.0))
+                    .rounded(px(p.raw.radius_sm))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
                     .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
-                    .px(px(7.0))
-                    .py(px(2.0))
                     .border_1()
                     .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent_fg } else { p.text_muted })
-                    .text_size(okami_ui::typeface::text_px(10.0))
+                    .bg(if active { p.selected } else { p.bg })
+                    .text_color(if active { p.accent } else { p.text_muted })
+                    .text_size(okami_ui::typeface::text_px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .when(!active, |el| {
                         el.hover(move |s| s.bg(p.hover).border_color(p.border))
+                    })
+                    .when(active, |el| {
+                        el.child(div().size(px(5.5)).rounded_full().bg(p.accent))
                     })
                     .child(short_desc),
             );
@@ -1835,12 +1881,12 @@ impl ChoView {
 
         div()
             .w_full()
-            .py_2()
+            .py(px(10.0))
             .border_t_1()
-            .border_color(p.border_subtle)
+            .border_color(p.raw.hairline)
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(8.0))
             .child(
                 div()
                     .flex()
@@ -1856,25 +1902,25 @@ impl ChoView {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(okami_ui::typeface::text_px(12.0))
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_size(okami_ui::typeface::text_px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
                                     .child(st.app_name.clone()),
                             )
                             .when(!st.media_name.is_empty(), |el| {
                                 el.child(
                                     div()
-                                        .text_size(okami_ui::typeface::text_px(10.5))
+                                        .text_size(okami_ui::typeface::text_px(11.0))
                                         .text_color(p.text_muted)
-                                        .child(format!("— {}", truncate_chars(&st.media_name, 42))),
+                                        .child(format!("· {}", truncate_chars(&st.media_name, 42))),
                                 )
                             }),
                     )
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .id(format!("st-{idx}-dn"))
@@ -1883,23 +1929,28 @@ impl ChoView {
                                         this.adjust_stream(stream_id, next, cx);
                                     }))
                                     .tab_index(0)
-                                    .min_h(px(40.))
-                                    .min_w(px(40.))
+                                    .h(px(26.))
+                                    .px(px(8.0))
+                                    .rounded(px(p.raw.radius_sm))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .cursor_pointer()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
+                                    .bg(p.bg)
                                     .border_1()
                                     .border_color(p.border_subtle)
-                                    .hover(move |s| s.bg(p.hover))
-                                    .text_size(okami_ui::typeface::text_px(10.5))
-                                    .child("-10%"),
+                                    .hover(move |s| s.bg(p.hover).border_color(p.border))
+                                    .text_size(okami_ui::typeface::text_px(11.0))
+                                    .child("−10%"),
                             )
                             .child(
                                 div()
-                                    .w(px(36.0))
-                                    .text_size(okami_ui::typeface::text_px(11.0))
-                                    .font_weight(FontWeight::BOLD)
+                                    .min_w(px(38.0))
+                                    .text_center()
+                                    .text_size(okami_ui::typeface::text_px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if st.muted { p.text_muted } else { p.text })
                                     .child(format!("{vol}%")),
                             )
                             .child(
@@ -1910,16 +1961,19 @@ impl ChoView {
                                         this.adjust_stream(stream_id, next, cx);
                                     }))
                                     .tab_index(0)
-                                    .min_h(px(40.))
-                                    .min_w(px(40.))
+                                    .h(px(26.))
+                                    .px(px(8.0))
+                                    .rounded(px(p.raw.radius_sm))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .cursor_pointer()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
+                                    .bg(p.bg)
                                     .border_1()
                                     .border_color(p.border_subtle)
-                                    .hover(move |s| s.bg(p.hover))
-                                    .text_size(okami_ui::typeface::text_px(10.5))
+                                    .hover(move |s| s.bg(p.hover).border_color(p.border))
+                                    .text_size(okami_ui::typeface::text_px(11.0))
                                     .child("+10%"),
                             )
                             .child(
@@ -1942,23 +1996,27 @@ impl ChoView {
                                         }
                                     }))
                                     .tab_index(0)
-                                    .min_h(px(40.))
-                                    .min_w(px(40.))
+                                    .h(px(26.))
+                                    .min_w(px(28.))
+                                    .px(px(8.0))
+                                    .rounded(px(p.raw.radius_sm))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                                     .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
                                     .border_1()
                                     .border_color(if st.muted { p.danger } else { p.border_subtle })
                                     .bg(if st.muted { p.danger_bg } else { p.bg })
                                     .text_color(if st.muted { p.danger } else { p.text })
-                                    .text_size(okami_ui::typeface::text_px(10.5))
-                                    .child(if st.muted { "Mudo" } else { "󰕾" }),
+                                    .text_size(okami_ui::typeface::text_px(11.5))
+                                    .hover(move |s| s.bg(p.hover))
+                                    .child(if st.muted { "󰝟 Mudo" } else { "󰕾" }),
                             ),
                     ),
             )
             .when_some(self.meters.get(&(stream_id, st.sink_id)), |d, m| {
-                let mut signal = div().flex().items_center().h(px(16.)).w_full();
+                let mut signal = div().flex().items_center().h(px(12.)).w_full();
                 for i in 0..40 {
                     signal = signal.child(
                         div()
@@ -1966,7 +2024,8 @@ impl ChoView {
                             .h(px(crate::meter::height(
                                 self.board.get("Estilo").unwrap_or(0) as usize,
                                 i,
-                            )))
+                            )
+                            .min(12.)))
                             .when(self.board.get("Estilo").unwrap_or(0) as usize > 1, |d| {
                                 d.mr(px(2.))
                             })
@@ -1982,14 +2041,20 @@ impl ChoView {
             .child({
                 let mut bar = div()
                     .flex()
-                    .flex_wrap()
+                    .items_center()
                     .w_full()
-                    .h(px(40.))
-                    .rounded_md()
-                    .overflow_hidden();
+                    .h(px(18.))
+                    .cursor_pointer();
+                let mut track = div()
+                    .flex()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .overflow_hidden()
+                    .bg(p.bar_track);
                 for n in 0..=limit / 5 {
                     let value = n * 5;
-                    bar = bar.child(
+                    track = track.child(
                         div()
                             .id(format!("stream-{stream_id}-{n}"))
                             .flex_1()
@@ -2019,6 +2084,7 @@ impl ChoView {
                             )),
                     );
                 }
+                bar = bar.child(track);
                 bar
             })
             .child(
@@ -2029,7 +2095,7 @@ impl ChoView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(okami_ui::typeface::text_px(10.0))
+                            .text_size(okami_ui::typeface::text_px(11.0))
                             .text_color(p.text_muted)
                             .child("Saída:"),
                     )
@@ -2044,127 +2110,170 @@ impl ChoView {
     ) -> impl IntoElement {
         let p = self.palette;
         let expanded = self.expanded_audio_cards.contains(&card.id);
-        let shown = card
+        let active_desc = card
             .profiles
             .iter()
-            .enumerate()
-            .filter(|(_, profile)| expanded || profile.0 == card.active_profile);
+            .find(|(k, _)| *k == card.active_profile)
+            .map(|(_, d)| d.clone())
+            .unwrap_or_else(|| card.active_profile.clone());
         let hidden_count = card.profiles.len();
-        let mut pills = div().flex().flex_col().gap_1();
-        for (p_idx, (pkey, pdesc)) in shown {
-            let active = *pkey == card.active_profile;
-            let cname = card.name.clone();
-            let key_clone = pkey.clone();
-            pills = pills.child(
-                div()
-                    .id(format!("card-{}-p{p_idx}", card.id))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        match set_card_profile(&cname, &key_clone) {
-                            Ok(()) => {
-                                this.show_toast("✓ Perfil da placa atualizado", true, cx);
-                                this.refresh_data(ChoTab::Audio, cx);
-                            }
-                            Err(e) => this.show_toast(e, false, cx),
-                        }
-                    }))
-                    .tab_index(0)
-                    .min_h(px(40.))
-                    .min_w(px(40.))
-                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(99.0))
-                    .border_1()
-                    .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent_fg } else { p.text })
-                    .text_size(okami_ui::typeface::text_px(10.5))
-                    .font_weight(if active {
-                        FontWeight::BOLD
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .when(!active, |el| {
-                        el.hover(move |s| s.bg(p.hover).border_color(p.accent))
-                    })
-                    .child(pdesc.clone())
-                    .when(expanded, |d| {
-                        d.child(div().text_size(px(11.)).child(if pkey == "off" {
-                            "Desativa esta placa."
-                        } else if pkey == "pro-audio" {
-                            "Disponibiliza canais individuais para produção de áudio."
-                        } else if pkey.contains("input:") && pkey.contains("output:") {
-                            "Duplex · reproduz e grava ao mesmo tempo."
-                        } else if pkey.contains("input:") {
-                            "Entrada · captura áudio do microfone ou da linha."
-                        } else if pkey.contains("hdmi") {
-                            "Saída digital para monitor ou TV."
-                        } else {
-                            "Saída · reproduz áudio neste dispositivo."
-                        }))
-                    }),
-            );
-        }
-
         let card_id = card.id;
-        if hidden_count > 0 || expanded {
-            pills = pills.child(
-                div()
-                    .id(format!("card-{card_id}-toggle-adv"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if this.expanded_audio_cards.contains(&card_id) {
-                            this.expanded_audio_cards.remove(&card_id);
-                        } else {
-                            this.expanded_audio_cards.insert(card_id);
-                        }
-                        cx.notify();
-                    }))
-                    .tab_index(0)
-                    .min_h(px(40.))
-                    .min_w(px(40.))
-                    .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
-                    .cursor_pointer()
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded(px(99.0))
-                    .border_1()
-                    .border_color(p.border_subtle)
-                    .bg(p.surface)
-                    .hover(move |s| s.bg(p.hover).border_color(p.border))
-                    .text_size(okami_ui::typeface::text_px(10.0))
-                    .text_color(p.text_muted)
-                    .child(if expanded {
-                        "Menos ▴".to_string()
-                    } else {
-                        format!("Escolher perfil ({hidden_count}) ▾")
-                    }),
-            );
+
+        let mut list = div().flex().flex_col().gap(px(4.0));
+        if expanded {
+            for (p_idx, (pkey, pdesc)) in card.profiles.iter().enumerate() {
+                let active = *pkey == card.active_profile;
+                let cname = card.name.clone();
+                let key_clone = pkey.clone();
+                let hint = if pkey == "off" {
+                    "Desativa esta placa"
+                } else if pkey == "pro-audio" {
+                    "Canais individuais para produção de áudio"
+                } else if pkey.contains("input:") && pkey.contains("output:") {
+                    "Duplex · reproduz e grava ao mesmo tempo"
+                } else if pkey.contains("input:") {
+                    "Entrada · captura microfone ou linha"
+                } else if pkey.contains("hdmi") {
+                    "Saída digital para monitor ou TV"
+                } else {
+                    "Saída · reproduz áudio neste dispositivo"
+                };
+                list = list.child(
+                    div()
+                        .id(format!("card-{}-p{p_idx}", card.id))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match set_card_profile(&cname, &key_clone) {
+                                Ok(()) => {
+                                    this.expanded_audio_cards.remove(&card_id);
+                                    this.show_toast("✓ Perfil da placa atualizado", true, cx);
+                                    this.refresh_data(ChoTab::Audio, cx);
+                                }
+                                Err(e) => this.show_toast(e, false, cx),
+                            }
+                        }))
+                        .tab_index(0)
+                        .min_h(px(36.))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(p.raw.radius_sm))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
+                        .cursor_pointer()
+                        .border_1()
+                        .border_color(if active { p.accent } else { p.border_subtle })
+                        .bg(if active { p.selected } else { p.bg })
+                        .hover(move |s| s.bg(p.hover))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(if active { p.accent } else { p.text_muted })
+                                .child(if active { "●" } else { "○" }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(okami_ui::typeface::text_px(11.5))
+                                        .font_weight(if active {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if active { p.accent } else { p.text })
+                                        .child(pdesc.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(p.text_muted)
+                                        .child(hint),
+                                ),
+                        ),
+                );
+            }
         }
 
         div()
             .w_full()
-            .py_2()
+            .py(px(8.0))
             .border_t_1()
-            .border_color(p.border_subtle)
-            .bg(p.surface)
+            .border_color(p.raw.hairline)
             .flex()
             .flex_col()
             .gap(px(8.0))
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(okami_ui::typeface::text_px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .child(card.description.clone()),
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .text_size(okami_ui::typeface::text_px(12.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text)
+                                            .child(card.description.clone()),
+                                    )
+                                    .child(self.badge_muted(format!("#{}", card.id))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(okami_ui::typeface::text_px(11.0))
+                                    .text_color(p.text_muted)
+                                    .child(active_desc),
+                            ),
                     )
-                    .child(self.badge_muted(format!("Card #{}", card.id))),
+                    .child(
+                        div()
+                            .id(format!("card-{card_id}-toggle-adv"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.expanded_audio_cards.contains(&card_id) {
+                                    this.expanded_audio_cards.remove(&card_id);
+                                } else {
+                                    this.expanded_audio_cards.insert(card_id);
+                                }
+                                cx.notify();
+                            }))
+                            .tab_index(0)
+                            .h(px(28.))
+                            .px(px(10.0))
+                            .rounded(px(p.raw.radius_sm))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .bg(p.bg)
+                            .hover(move |s| s.bg(p.hover).border_color(p.border))
+                            .text_size(okami_ui::typeface::text_px(11.0))
+                            .text_color(p.text)
+                            .child(if expanded {
+                                "Fechar ▴".to_string()
+                            } else {
+                                format!("Alterar ({hidden_count}) ▾")
+                            }),
+                    ),
             )
-            .child(pills)
+            .when(expanded, |d| d.child(list))
     }
 
     fn monitor_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2416,8 +2525,10 @@ impl ChoView {
     }
     fn render_monitor_card(&self, mon: &MonitorInfo, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        let expanded = self.expanded_monitors.contains(&mon.name);
+        let mon_name_toggle = mon.name.clone();
 
-        let mut modes_wrap = div().flex().flex_col().gap_1();
+        let mut modes_wrap = div().flex().flex_col().gap(px(6.0));
         let mut resolutions: Vec<((u32, u32), gpui::Div)> = Vec::new();
         for (m_idx, mode) in mon.available_modes.iter().enumerate() {
             let clean = mode.trim_end_matches("Hz");
@@ -2443,10 +2554,15 @@ impl ChoView {
                 .unwrap_or_else(|| {
                     resolutions.push((
                         (w, h),
-                        div().flex().flex_wrap().gap_2().items_center().child(
+                        div().flex().flex_wrap().gap(px(6.0)).items_center().child(
                             div()
-                                .w(px(140.))
-                                .text_size(px(13.))
+                                .w(px(124.))
+                                .text_size(px(12.5))
+                                .font_weight(if w == mon.width && h == mon.height {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
                                 .text_color(if different { p.warn } else { p.text })
                                 .child(format!("{w} × {h}{}", if different { " *" } else { "" })),
                         ),
@@ -2467,19 +2583,21 @@ impl ChoView {
                         );
                     }))
                     .tab_index(0)
-                    .min_h(px(40.))
-                    .min_w(px(40.))
+                    .h(px(28.))
+                    .px(px(10.0))
+                    .rounded(px(p.raw.radius_sm))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
-                    .px(px(9.0))
-                    .py(px(5.0))
-                    .rounded_md()
+                    .border_1()
                     .border_color(if is_cur { p.accent } else { p.border_subtle })
-                    .bg(if is_cur { p.accent } else { p.bg })
-                    .text_color(if is_cur { p.accent_fg } else { p.text })
+                    .bg(if is_cur { p.selected } else { p.surface })
+                    .text_color(if is_cur { p.accent } else { p.text })
                     .text_size(okami_ui::typeface::text_px(11.0))
                     .font_weight(if is_cur {
-                        FontWeight::BOLD
+                        FontWeight::SEMIBOLD
                     } else {
                         FontWeight::NORMAL
                     })
@@ -2492,15 +2610,61 @@ impl ChoView {
                     )),
             );
         }
-        for (_, row) in resolutions {
-            modes_wrap = modes_wrap.child(row);
+        let total_res = resolutions.len();
+        let other_res = total_res.saturating_sub(1);
+        for ((w, h), row) in resolutions {
+            if expanded || (w == mon.width && h == mon.height) {
+                modes_wrap = modes_wrap.child(row);
+            }
         }
-        modes_wrap = modes_wrap.child(
-            div()
-                .text_color(p.text_muted)
-                .text_size(px(12.))
-                .child("* Proporção diferente da atual"),
-        );
+        if other_res > 0 {
+            modes_wrap = modes_wrap.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt(px(4.0))
+                    .child(
+                        div()
+                            .id(format!("mon-{}-toggle-res", mon.name))
+                            .tab_index(0)
+                            .h(px(28.))
+                            .px(px(10.0))
+                            .rounded(px(p.raw.radius_sm))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .bg(p.surface)
+                            .hover(move |s| s.bg(p.hover).border_color(p.border))
+                            .text_size(px(11.0))
+                            .text_color(p.text)
+                            .child(if expanded {
+                                "Recolher resoluções ▴".to_string()
+                            } else {
+                                format!("Outras resoluções ({other_res}) ▾")
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.expanded_monitors.contains(&mon_name_toggle) {
+                                    this.expanded_monitors.remove(&mon_name_toggle);
+                                } else {
+                                    this.expanded_monitors.insert(mon_name_toggle.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .when(expanded, |d| {
+                        d.child(
+                            div()
+                                .text_color(p.text_muted)
+                                .text_size(px(11.))
+                                .child("* Proporção diferente da atual"),
+                        )
+                    }),
+            );
+        }
         // Scale pills
         let mut scale_row = div().flex().flex_wrap().gap(px(6.0));
         for sc in [1.0f32, 1.25, 1.5, 2.0] {
@@ -2523,17 +2687,24 @@ impl ChoView {
                         );
                     }))
                     .tab_index(0)
-                    .min_h(px(40.))
-                    .min_w(px(40.))
+                    .h(px(28.))
+                    .px(px(10.0))
+                    .rounded(px(p.raw.radius_sm))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded_md()
+                    .border_1()
                     .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent_fg } else { p.text })
+                    .bg(if active { p.selected } else { p.surface })
+                    .text_color(if active { p.accent } else { p.text })
                     .text_size(okami_ui::typeface::text_px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .when(!active, |el| {
                         el.hover(move |s| s.bg(p.hover).border_color(p.border))
                     })
@@ -2554,17 +2725,24 @@ impl ChoView {
                         this.apply_display_change_safely(&mon_c, &cur_mode, mon_c.scale, tr, cx);
                     }))
                     .tab_index(0)
-                    .min_h(px(40.))
-                    .min_w(px(40.))
+                    .h(px(28.))
+                    .px(px(10.0))
+                    .rounded(px(p.raw.radius_sm))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .focus_visible(move |s| s.bg(p.selected).text_color(p.accent))
                     .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded_md()
+                    .border_1()
                     .border_color(if active { p.accent } else { p.border_subtle })
-                    .bg(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent_fg } else { p.text })
+                    .bg(if active { p.selected } else { p.surface })
+                    .text_color(if active { p.accent } else { p.text })
                     .text_size(okami_ui::typeface::text_px(11.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::NORMAL
+                    })
                     .when(!active, |el| {
                         el.hover(move |s| s.bg(p.hover).border_color(p.border))
                     })
@@ -2756,52 +2934,82 @@ impl ChoView {
         let total = matches.clone().count();
         let pages = total.div_ceil(8).max(1);
         let page = self.package_page.min(pages - 1);
-        let mut list = div().flex().flex_col().gap_3().child(format!(
-            "{:.1} MiB   ·   {} resultados   ·   {} / {}",
-            bytes,
-            total,
-            page + 1,
-            pages
-        ));
-        let mut filters = div().flex().flex_wrap().gap_2();
-        for (i, label) in ["Todos", "Explícitos", "Dependências", "Órfãos"]
-            .iter()
-            .enumerate()
-        {
-            filters = filters.child(
-                div()
-                    .text_color(if self.category == i {
-                        p.accent
-                    } else {
-                        p.text_muted
-                    })
-                    .child(self.button(format!("cat{i}"), *label, cx, move |v, _| {
+        let filter_items: Vec<gpui::AnyElement> =
+            ["Todos", "Explícitos", "Dependências", "Órfãos"]
+                .iter()
+                .enumerate()
+                .map(|(i, label)| {
+                    okami_ui::widgets::segmented_item(
+                        format!("cat{i}"),
+                        *label,
+                        self.category == i,
+                        &p.raw,
+                    )
+                    .tab_index(0)
+                    .on_click(cx.listener(move |v, _, _, cx| {
                         v.category = i;
                         v.package_page = 0;
-                    })),
+                        cx.notify();
+                    }))
+                    .into_any_element()
+                })
+                .collect();
+        let filters = okami_ui::widgets::segmented_group(filter_items, &p.raw);
+
+        let pager = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .py(px(4.0))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(p.text_muted)
+                    .child(format!("{bytes:.1} MiB · {total} pacotes")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .when(page > 0, |d| {
+                        d.child(self.tool_btn(
+                            "prev-page",
+                            "‹ Anterior",
+                            cx.listener(move |this, _, _, cx| {
+                                this.package_page = page - 1;
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .child(
+                        div()
+                            .px_2()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.text)
+                            .child(format!("{} / {pages}", page + 1)),
+                    )
+                    .when(page + 1 < pages, |d| {
+                        d.child(self.tool_btn(
+                            "next-page",
+                            "Próxima ›",
+                            cx.listener(move |this, _, _, cx| {
+                                this.package_page = page + 1;
+                                cx.notify();
+                            }),
+                        ))
+                    }),
             );
-        }
-        list = list.child(filters);
-        if page > 0 {
-            list = list.child(self.tool_btn(
-                "prev-page",
-                "Anterior",
-                cx.listener(move |this, _, _, cx| {
-                    this.package_page = page - 1;
-                    cx.notify();
-                }),
-            ));
-        }
-        if page + 1 < pages {
-            list = list.child(self.tool_btn(
-                "next-page",
-                "Próxima",
-                cx.listener(move |this, _, _, cx| {
-                    this.package_page = page + 1;
-                    cx.notify();
-                }),
-            ));
-        }
+
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(filters)
+            .child(pager);
         if self.packages.is_empty() {
             list = list.child("Aguardando o Pacman ou gerenciador indisponível.")
         }
@@ -3457,19 +3665,21 @@ impl ChoView {
         div()
             .id(id)
             .tab_index(0)
-            .min_h(px(40.))
-            .min_w(px(40.))
+            .h(px(30.))
+            .px(px(10.0))
+            .flex()
+            .items_center()
+            .justify_center()
             .focus_visible(move |s| s.border_color(p.accent))
             .on_click(on_click)
             .cursor_pointer()
-            .px(px(10.0))
-            .py(px(5.0))
-            .rounded(px(p.radius))
+            .rounded(px(p.raw.radius_sm))
             .border_1()
             .border_color(p.border_subtle)
             .bg(p.bg)
-            .hover(move |s| s.bg(p.hover).border_color(p.accent))
-            .text_size(okami_ui::typeface::text_px(11.0))
+            .hover(move |s| s.bg(p.hover).border_color(p.border))
+            .text_size(okami_ui::typeface::text_px(11.5))
+            .text_color(p.text)
             .child(label)
     }
 

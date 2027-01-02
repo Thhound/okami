@@ -9,8 +9,6 @@ name = "okami"
 path = "src/main.rs"
 
 [dependencies]
-async-signal = "0.2"
-smol.workspace = true
 okami-theme.workspace = true
 okami-core.workspace = true
 okami-obi = { path = "../okami-obi" }
@@ -22,8 +20,4 @@ okami-hibiki = { path = "../okami-hibiki" }
 okami-miru = { path = "../okami-miru" }
 okami-myaku = { path = "../okami-myaku" }
 okami-tana = { path = "../okami-tana" }
-gpui.workspace = true
-gpui_platform.workspace = true
-okami-ui.workspace = true
-serde_json.workspace = true
-unicode-segmentation = "1"
+okami-fumi = { path = "../okami-fumi" }

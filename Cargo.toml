@@ -13,6 +13,7 @@ members = [
     "crates/okami-miru",
     "crates/okami-myaku",
     "crates/okami-tana",
+    "crates/okami-fumi",
     "crates/okami-bin",
 ]
 

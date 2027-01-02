@@ -14,6 +14,7 @@ use gpui::{
 };
 use gpui_platform::application;
 use okami_core::atomic::write_atomic_str;
+use okami_core::config_watch::{ConfigWatchGuard, watch_config};
 use okami_core::instance::{runtime_pid_file, stop_previous_for};
 use okami_theme::AppId;
 use okami_ui::{
@@ -52,6 +53,9 @@ struct ObiView {
     tray_handle: Arc<TrayHandle>,
     clock: String,
     palette: UiPalette,
+    wave_phase: u8,
+    wave_task: Option<gpui::Task<()>>,
+    _config_watch: Option<ConfigWatchGuard>,
 }
 
 impl ObiView {
@@ -127,12 +131,22 @@ impl ObiView {
             }))
         };
 
-        // 5. Clock aligned to exact second boundary + live Okami Lua theme watcher
+        // 5. Live Okami Lua theme hot-reload via inotify (init.lua / overrides.lua)
+        let config_watch = {
+            let tx_w = tx.clone();
+            watch_config(move || {
+                let _ = tx_w.try_send(BarEvent::ThemeChanged);
+            })
+            .ok()
+        };
+        let poll_theme_fallback = config_watch.is_none();
+
+        // 6. Clock aligned to exact second boundary
         {
             let tx_c = tx.clone();
             std::thread::spawn(move || {
                 let mut last_clock = format_clock_pt_br();
-                let mut last_sig = UiPalette::current_signature();
+                let mut last_sig = poll_theme_fallback.then(UiPalette::current_signature);
                 loop {
                     let now_ms = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -146,11 +160,13 @@ impl ObiView {
                             break;
                         }
                     }
-                    let sig = UiPalette::current_signature();
-                    if sig != last_sig {
-                        last_sig = sig;
-                        if tx_c.try_send(BarEvent::ThemeChanged).is_err() {
-                            break;
+                    if let Some(prev_sig) = last_sig.as_mut() {
+                        let sig = UiPalette::current_signature();
+                        if sig != *prev_sig {
+                            *prev_sig = sig;
+                            if tx_c.try_send(BarEvent::ThemeChanged).is_err() {
+                                break;
+                            }
                         }
                     }
                 }
@@ -163,7 +179,36 @@ impl ObiView {
                     match ev {
                         BarEvent::Hypr(s) => view.hypr = s,
                         BarEvent::Suzu(s) => view.suzu = s,
-                        BarEvent::Audio(a) => view.audio = a,
+                        BarEvent::Audio(a) => {
+                            let active = a.playing && !a.muted;
+                            view.audio = a;
+                            if active {
+                                if view.wave_task.is_none() {
+                                    view.wave_task = Some(cx.spawn(async move |this, cx| {
+                                        loop {
+                                            cx.background_executor()
+                                                .timer(Duration::from_millis(140))
+                                                .await;
+                                            let keep = this.update(cx, |v, cx| {
+                                                if v.audio.playing && !v.audio.muted {
+                                                    v.wave_phase = v.wave_phase.wrapping_add(1);
+                                                    cx.notify();
+                                                    true
+                                                } else {
+                                                    v.wave_task = None;
+                                                    false
+                                                }
+                                            });
+                                            if !matches!(keep, Ok(true)) {
+                                                break;
+                                            }
+                                        }
+                                    }));
+                                }
+                            } else {
+                                view.wave_task = None;
+                            }
+                        }
                         BarEvent::Tray(t) => view.tray = t,
                         BarEvent::Clock(c) => view.clock = c,
                         BarEvent::ThemeChanged => {
@@ -189,6 +234,9 @@ impl ObiView {
             tray_handle,
             clock: initial_clock,
             palette,
+            wave_phase: 0,
+            wave_task: None,
+            _config_watch: config_watch,
         }
     }
 }
@@ -533,28 +581,35 @@ impl Render for ObiView {
                 .when(suzu_count>0,|el|el.child(div().rounded_full().px(px(5.)).text_size(px(10.)).bg(if suzu_dnd{p.danger_bg}else{p.selected}).child(if suzu_count>99{"99+".into()}else{suzu_count.to_string()}))),
         );
 
-        // 3. PipeWire audio capsule
-        let audio_icon = if self.audio.muted || self.audio.pct == 0 {
-            "󰝟"
-        } else if self.audio.pct < 35 {
-            "󰕿"
-        } else if self.audio.pct < 70 {
-            "󰖀"
+        // 3. PipeWire audio capsule (somente ícone; quando tocando música, exibe waveform animada)
+        let audio_icon = format_audio_capsule(&self.audio);
+        let audio_playing = self.audio.playing && !self.audio.muted;
+        let audio_visual = if audio_playing {
+            let heights = wave_bar_heights(self.wave_phase);
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(2.0))
+                .h(px(14.0))
+                .children(heights.into_iter().map(|h| {
+                    div()
+                        .w(px(2.0))
+                        .h(px(h))
+                        .rounded_full()
+                        .bg(p.accent)
+                }))
+                .into_any_element()
         } else {
-            "󰕾"
+            div().child(audio_icon).into_any_element()
         };
-        let audio_text = if self.audio.muted {
-            "󰝟 mudo".to_string()
-        } else {
-            format!("{audio_icon} {}%", self.audio.pct)
-        };
-
         let volumes_bin = format!("{bin_dir}/koma");
         right_group = right_group.child(
             div()
                 .id("obi-audio")
                 .h_full()
-                .px(px(9.0))
+                .w(px(30.0))
                 .rounded(px(island_r))
                 .bg(if self.audio.muted { cap_surf } else { cap_bg })
                 .border_1()
@@ -562,7 +617,7 @@ impl Render for ObiView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(okami_ui::typeface::text_px(11.5))
+                .text_size(okami_ui::typeface::text_px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if self.audio.muted { p.text_muted } else { p.text })
                 .cursor_pointer()
@@ -587,7 +642,7 @@ impl Render for ObiView {
                 .on_click(cx.listener(move |_, _, _, _| {
                     spawn_detached(&volumes_bin, &["--toggle", "--tab", "volumes"]);
                 }))
-                .child(if self.audio.outputs>1{format!("{audio_text} · {} saídas",self.audio.outputs)}else{audio_text}),
+                .child(audio_visual),
         );
 
         // 4. Power menu capsule
@@ -682,8 +737,8 @@ impl Drop for PidGuard {
 pub fn run() {
     let _guard = PidGuard::replace_existing();
     if okami_core::lua_config::config_dir().join("animated-wallpaper").is_file(){
-        if let Ok(exe)=std::env::current_exe(){
-            spawn_detached(&exe.to_string_lossy(),&["cho","--restore-wallpaper"]);
+        if let Some(exe)=crate::services::resolve_okami_exe(){
+            spawn_detached(&exe,&["cho","--restore-wallpaper"]);
         }
     }
     let bar_w = (primary_monitor_logical_width() - MARGIN_SIDE * 2.0).max(640.0);
@@ -727,6 +782,32 @@ pub fn run() {
     });
 }
 
+fn wave_bar_heights(phase: u8) -> [f32; 4] {
+    const PATTERNS: [[f32; 4]; 8] = [
+        [4.0, 11.0, 7.0, 5.0],
+        [7.0, 13.0, 10.0, 4.0],
+        [10.0, 8.0, 13.0, 7.0],
+        [6.0, 5.0, 11.0, 12.0],
+        [4.0, 9.0, 6.0, 10.0],
+        [8.0, 12.0, 9.0, 6.0],
+        [11.0, 7.0, 12.0, 5.0],
+        [5.0, 10.0, 8.0, 9.0],
+    ];
+    PATTERNS[(phase as usize) % PATTERNS.len()]
+}
+
+fn format_audio_capsule(audio: &AudioState) -> &'static str {
+    if audio.muted || audio.pct == 0 {
+        "󰝟"
+    } else if audio.pct < 35 {
+        "󰕿"
+    } else if audio.pct < 70 {
+        "󰖀"
+    } else {
+        "󰕾"
+    }
+}
+
 fn next_clock_tick_delay(now_ms: u64) -> Duration {
     let rem = 1000 - (now_ms % 1000);
     Duration::from_millis(rem.max(10))
@@ -741,5 +822,22 @@ mod clock_tests {
         assert_eq!(next_clock_tick_delay(1_000), Duration::from_millis(1000));
         assert_eq!(next_clock_tick_delay(1_250), Duration::from_millis(750));
         assert_eq!(next_clock_tick_delay(1_999), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn audio_capsule_shows_only_icon() {
+        for state in [
+            AudioState { outputs: 2, pct: 90, muted: false, playing: false },
+            AudioState { outputs: 3, pct: 150, muted: false, playing: true },
+            AudioState { outputs: 1, pct: 0, muted: true, playing: false },
+            AudioState { outputs: 2, pct: 50, muted: true, playing: true },
+        ] {
+            let text = format_audio_capsule(&state);
+            assert_eq!(text.chars().count(), 1, "capsule must render only 1 icon glyph");
+            assert!(!text.contains('%'));
+            assert!(!text.contains("saídas"));
+            assert!(!text.contains("mudo"));
+        }
+        assert_eq!(wave_bar_heights(0).len(), 4);
     }
 }

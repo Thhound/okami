@@ -885,3 +885,42 @@ fn jpeg_exif_all_orientations() {
     }
     std::fs::remove_file(path).unwrap();
 }
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct CropSelection {
+    pub start: (f32, f32),
+    pub end: (f32, f32),
+}
+
+impl CropSelection {
+    pub fn bounds(self, (width, height): (u32, u32)) -> (u32, u32, u32, u32) {
+        let axis = |a: f32, b: f32, limit: u32| {
+            let a = (a.round() as u32).min(limit);
+            let b = (b.round() as u32).min(limit);
+            (a.min(b), a.abs_diff(b))
+        };
+        let (x, w) = axis(self.start.0, self.end.0, width);
+        let (y, h) = axis(self.start.1, self.end.1, height);
+        (x, y, w, h)
+    }
+}
+
+pub(crate) fn crop_rgba_region(src: &RgbaImage, selection: CropSelection) -> Option<RgbaImage> {
+    let (x, y, w, h) = selection.bounds(src.dimensions());
+    (w >= 8 && h >= 8).then(|| image::imageops::crop_imm(src, x, y, w, h).to_image())
+}
+
+#[test]
+fn crop_rgba_region_clamps_and_crops_cleanly() {
+    let src = RgbaImage::from_fn(20, 16, |x, y| Rgba([x as u8, y as u8, 42, 127]));
+    let crop = |start, end| crop_rgba_region(&src, CropSelection { start, end });
+    let exact = crop((11., 13.), (3., 5.)).unwrap();
+    assert_eq!(exact.dimensions(), (8, 8));
+    for (x, y, pixel) in exact.enumerate_pixels() {
+        assert_eq!(pixel, src.get_pixel(x + 3, y + 5));
+    }
+    assert_eq!(crop((-3., -2.), (21., 40.)).unwrap(), src);
+    assert!(crop((13., 0.), (30., 12.)).is_none());
+    assert!(crop((0., 1.), (10., 8.)).is_none());
+    assert!(crop((5., 5.), (5., 5.)).is_none());
+}

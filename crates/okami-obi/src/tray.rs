@@ -426,13 +426,22 @@ pub fn start_tray_service(on_items: impl Fn(Vec<TrayEntry>) + Send + 'static) ->
                                         .get_property::<zbus::zvariant::OwnedObjectPath>("Menu")
                                         .await
                                     {
-                                        if menu.as_str() != "/" && menu.as_str() != "/NO_DBUSMENU" {
-                                            if let Ok(exe) = std::env::current_exe() {
-                                                crate::services::spawn_detached(
-                                                    &exe.to_string_lossy(),
-                                                    &["obi", "--tray-menu", &bus, menu.as_str(), &x.to_string(), &width.to_string()],
-                                                );
-                                                continue;
+                                        let m = menu.as_str();
+                                        if !m.is_empty() && m != "/" && m != "/NO_DBUSMENU" {
+                                            if let Some(exe) = crate::services::resolve_okami_exe() {
+                                                if crate::services::try_spawn_detached(
+                                                    &exe,
+                                                    &[
+                                                        "obi",
+                                                        "--tray-menu",
+                                                        &bus,
+                                                        m,
+                                                        &x.to_string(),
+                                                        &width.to_string(),
+                                                    ],
+                                                ) {
+                                                    continue;
+                                                }
                                             }
                                         }
                                     }

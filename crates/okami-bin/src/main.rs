@@ -7,7 +7,6 @@
 //!   okami theme [id] [--app <app>]
 //!   okami list
 
-mod fumi;
 use std::path::Path;
 
 use okami_core::hypr::sync_hypr_theme_borders;
@@ -106,6 +105,27 @@ fn dispatch(app: AppId) {
         let _ = std::fs::write("/proc/thread-self/comm", role);
     }
     let _diagnostics = okami_core::diagnostics::start(app);
+    // Toca o micro-som opcional de papel washi ao abrir aplicativos interativos (nunca em daemons/serviços)
+    let is_bg_service = std::env::args().any(|a| {
+        matches!(
+            a.as_str(),
+            "--daemon" | "--file-manager-service" | "--restore-wallpaper" | "--tray-menu"
+        )
+    });
+    if !is_bg_service
+        && matches!(
+            app,
+            AppId::Tana
+                | AppId::Fumi
+                | AppId::Mado
+                | AppId::Cho
+                | AppId::Koma
+                | AppId::Miru
+                | AppId::Myaku
+        )
+    {
+        okami_core::sound::play_paper_sfx(false);
+    }
     match app {
         AppId::Obi => okami_obi::run(),
         AppId::Suzu => okami_suzu::run(),
@@ -115,7 +135,7 @@ fn dispatch(app: AppId) {
         AppId::Hibiki => okami_hibiki::run(),
         AppId::Miru => okami_miru::run(),
         AppId::Myaku => okami_myaku::run(),
-        AppId::Fumi => fumi::run(),
+        AppId::Fumi => okami_fumi::run(),
         AppId::Tana => okami_tana::run(),
     }
 }

@@ -133,6 +133,52 @@ const PANELS: &[(usize, &str, &str, &[&str], Option<ChoTab>)] = &[
     (7, "Sistema", "linux kernel", &[], Some(ChoTab::About)),
     (7, "Sobre", "versão", &[], Some(ChoTab::About)),
 ];
+pub(super) struct SysInfoCache {
+    hostname: String,
+    kernel: String,
+    cpu: String,
+    mem_gib: String,
+}
+
+impl SysInfoCache {
+    fn load() -> Self {
+        let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
+        let cpu_raw = read("/proc/cpuinfo");
+        let mem_raw = read("/proc/meminfo");
+        let field = |text: &str, k: &str| {
+            text.lines()
+                .find(|l| l.starts_with(k))
+                .and_then(|l| l.split_once(':'))
+                .map(|(_, s)| s.trim().to_owned())
+                .unwrap_or_default()
+        };
+        let mem_gib = format!(
+            "{:.1} GiB",
+            field(&mem_raw, "MemTotal")
+                .split_whitespace()
+                .next()
+                .unwrap_or("0")
+                .parse::<f64>()
+                .unwrap_or_default()
+                / 1048576.
+        );
+        let hostname = read("/etc/hostname")
+            .trim()
+            .to_owned();
+        let hostname = if hostname.is_empty() {
+            "okami".to_string()
+        } else {
+            hostname
+        };
+        Self {
+            hostname,
+            kernel: read("/proc/sys/kernel/osrelease").trim().to_owned(),
+            cpu: field(&cpu_raw, "model name"),
+            mem_gib,
+        }
+    }
+}
+
 pub(super) struct Board {
     pub(super) group: usize,
     query: String,
@@ -146,6 +192,7 @@ pub(super) struct Board {
     page: usize,
     pub(super) defaults: BTreeMap<&'static str, String>,
     system_name: String,
+    sys_info: SysInfoCache,
     error: String,
 }
 // The two values are written together, only on Apply.
@@ -176,6 +223,7 @@ fn units(width: f32) -> usize {
         2
     }
 }
+#[cfg(test)]
 fn wide(title: &str) -> bool {
     matches!(
         title,
@@ -191,6 +239,7 @@ fn wide(title: &str) -> bool {
     )
 }
 // Minimize the deviation from the preferred spans while filling each row.
+#[cfg(test)]
 fn fit_spans(wides: &[bool], units: usize) -> Vec<usize> {
     let mut dp = vec![vec![(usize::MAX, 0); units + 1]; wides.len() + 1];
     dp[wides.len()][0] = (0, 0);
@@ -267,6 +316,7 @@ impl Board {
                 .unwrap_or("Linux")
                 .trim_matches('"')
                 .to_owned(),
+            sys_info: SysInfoCache::load(),
             themes: load_theme_registry().all_themes(),
             error: String::new(),
         }
@@ -999,21 +1049,35 @@ impl ChoView {
         div()
             .flex()
             .items_center()
-            .gap_2()
+            .gap_3()
+            .bg(p.rail)
             .border_t_1()
-            .border_color(p.border)
-            .px_4()
+            .border_color(p.raw.hairline)
+            .px_5()
             .py_2()
             .child(
                 div()
                     .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .text_size(px(12.5))
+                    .text_color(if n > 0 { p.text } else { p.text_muted })
+                    .when(n > 0, |d| {
+                        d.child(div().size(px(7.)).rounded_full().bg(p.accent))
+                    })
                     .child(match n {
-                        0 => "Sem alterações".to_string(),
+                        0 => "Todas as alterações salvas".to_string(),
                         1 => "1 alteração pendente".to_string(),
                         _ => format!("{n} alterações pendentes"),
                     })
                     .when(!self.board.error.is_empty(), |d| {
-                        d.child(div().text_color(p.danger).child(self.board.error.clone()))
+                        d.child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(p.danger)
+                                .child(format!("· {}", self.board.error)),
+                        )
                     }),
             )
             .when(n > 0, |d| {
@@ -1022,14 +1086,22 @@ impl ChoView {
                         div()
                             .bg(p.accent)
                             .text_color(p.accent_fg)
-                            .rounded_md()
+                            .rounded(px(p.raw.radius_sm))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(
                                 self.button("apply".into(), "Aplicar", cx, |v, _| v.apply_board()),
                             ),
                     )
             })
             .when(n == 0, |d| {
-                d.child(div().opacity(0.45).px_2().child("Aplicar"))
+                d.child(
+                    div()
+                        .opacity(0.42)
+                        .px_3()
+                        .py_1()
+                        .text_size(px(12.5))
+                        .child("Aplicar"),
+                )
             })
     }
     pub(super) fn preview_palette(&self) -> Palette {
@@ -1045,18 +1117,18 @@ impl ChoView {
         let mut tabs = div()
             .flex()
             .flex_wrap()
-            .px_3()
+            .items_center()
+            .gap_1()
+            .bg(p.rail)
+            .px_4()
             .border_b_1()
-            .border_color(p.border_subtle)
-            .text_size(px(13.));
+            .border_color(p.raw.hairline);
         for (i, name) in GROUPS.iter().enumerate() {
             let active = i == self.board.group;
             tabs = tabs.child(
-                div()
-                    .border_b_2()
-                    .border_color(if active { p.accent } else { p.bg })
-                    .text_color(if active { p.accent } else { p.text_muted })
-                    .child(self.button(format!("group{i}"), *name, cx, move |v, cx| {
+                okami_ui::widgets::tab_strip_item(("group", i), *name, active, &p.raw)
+                    .tab_index(0)
+                    .on_click(cx.listener(move |v, _, _, cx| {
                         v.net_editor = None;
                         v.profile_action = None;
                         v.flag = None;
@@ -1064,6 +1136,7 @@ impl ChoView {
                         v.board.query.clear();
                         v.content_scroll.set_offset(gpui::point(px(0.), px(0.)));
                         v.refresh_group(cx);
+                        cx.notify();
                     })),
             );
         }
@@ -1073,44 +1146,68 @@ impl ChoView {
         let p = self.palette;
         let b = &self.board;
         let query = b.query.trim().to_lowercase();
-        let spacing = [8., 12., 18.][b.get("Densidade").unwrap_or(1) as usize];
+        let spacing = [10., 14., 20.][b.get("Densidade").unwrap_or(1) as usize];
         let icon_color = if b.get("Ícones monocromáticos") == Some(0) {
             p.accent
         } else {
-            p.text_muted
+            p.raw.text_tertiary
         };
-        let units = units(width);
-        let mut page = div()
+        let _units = units(width);
+        let page = div()
             .id("board-scroll")
             .track_scroll(&self.content_scroll)
             .overflow_y_scroll()
             .flex_1()
             .min_h_0()
-            .p(px(20.))
+            .w_full()
+            .bg(p.bg);
+
+        let mut col = div()
+            .w_full()
+            .max_w(px(760.))
+            .mx_auto()
+            .px(px(24.))
+            .py(px(22.))
             .flex()
             .flex_col()
-            .gap(px(spacing))
-            .text_size(px(14.))
+            .gap(px(spacing + 6.))
+            .text_size(px(13.5))
             .child(
                 div()
-                    .text_size(px(21.))
-                    .font_weight(FontWeight::BOLD)
-                    .child(if query.is_empty() {
-                        GROUPS[b.group]
-                    } else {
-                        "Resultados"
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .pb(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(22.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text)
+                            .child(if query.is_empty() {
+                                GROUPS[b.group]
+                            } else {
+                                "Resultados da busca"
+                            }),
+                    )
+                    .when(query.is_empty(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(p.text_muted)
+                                .child(DESCRIPTIONS[b.group]),
+                        )
                     }),
             );
-        if query.is_empty() {
-            page = page.child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(p.text_muted)
-                    .child(DESCRIPTIONS[b.group]),
-            );
+
+        if let Some(lua_err) = okami_core::lua_config::last_lua_error() {
+            col = col.child(okami_ui::widgets::inline_banner(
+                format!("Aviso no init.lua (mantido último tema válido): {lua_err}"),
+                okami_ui::widgets::BannerTone::Warn,
+                &p.raw,
+            ));
         }
-        let mut wides = vec![];
-        let mut cards = vec![];
+
+        let mut sections = vec![];
         for (id, &(group, title, tags, keys, _entry)) in PANELS.iter().enumerate() {
             if query.is_empty() && group != b.group {
                 continue;
@@ -1154,51 +1251,64 @@ impl ChoView {
                     "Padrões" => !b.defaults.is_empty(),
                     _ => false,
                 };
-            let mut card = div()
-                .id(("panel", id))
-                .flex()
-                .flex_col()
-                .bg(p.surface)
-                .rounded_md()
-                .border_1()
-                .border_color(p.border_subtle)
-                .p(px(spacing))
-                .child(
-                    div()
-                        .font_weight(FontWeight::BOLD)
-                        .pb_2()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().text_color(icon_color).child(ICONS[id]))
-                        .text_size(px(16.))
-                        .child(format!(
-                            "{}{}{}",
-                            if pending { "● " } else { "" },
-                            if query.is_empty() {
-                                String::new()
-                            } else {
-                                format!("{} / ", GROUPS[group])
-                            },
-                            title
-                        )),
-                );
             let subtitle = match title {
-                "Aparência" => format!("{} temas · ACID, Riot e comunidade", b.themes.len()),
+                "Aparência" => format!(
+                    "{} temas · Letters (Washi / Sumi), Catppuccin Latte e comunidade",
+                    b.themes.len()
+                ),
                 "Tipografia" => "Fonte, escala e cor do texto".to_string(),
                 "Papéis de parede" => "Fundo da área de trabalho".into(),
                 "Ícones" => "Tema dos ícones do sistema".into(),
                 _ => String::new(),
             };
-            if !subtitle.is_empty() {
-                card = card.child(
+            let section_heading = div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(4.))
+                .pb(px(6.))
+                .child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(p.text_muted)
-                        .pb_2()
-                        .child(subtitle),
-                );
-            }
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_size(px(13.)).text_color(icon_color).child(ICONS[id]))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.raw.text_tertiary)
+                                .child(if query.is_empty() {
+                                    title.to_string()
+                                } else {
+                                    format!("{}  /  {title}", GROUPS[group])
+                                }),
+                        )
+                        .when(pending, |d| {
+                            d.child(div().size(px(6.)).rounded_full().bg(p.accent))
+                        }),
+                )
+                .when(!subtitle.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.text_muted)
+                            .child(subtitle),
+                    )
+                });
+            let mut card = div()
+                .id(("panel", id))
+                .flex()
+                .flex_col()
+                .bg(p.surface)
+                .rounded(px(p.card_radius))
+                .border_1()
+                .border_color(p.border_subtle)
+                .shadow(okami_ui::card_shadow(&p.raw))
+                .overflow_hidden()
+                .px(px(14.))
+                .py(px(10.))
+                .gap(px(4.));
             for &title in if group == 6 {
                 std::slice::from_ref(&title)
             } else if title == "Aparência" && all {
@@ -1422,58 +1532,121 @@ impl ChoView {
                     "Visualizador" => card = card.child(self.pipewire_controls(cx)),
                     "Saída" | "Entrada" => {
                         let input = title == "Entrada";
-                        for dev in if input {
+                        let devs = if input {
                             &self.audio.sources
                         } else {
                             &self.audio.sinks
-                        } {
+                        };
+                        for (di, dev) in devs.iter().enumerate() {
                             let name = dev.name.clone();
                             let mute_name = name.clone();
-                            let label = if dev.is_default {
-                                "Padrão"
-                            } else {
-                                "Usar agora"
-                            };
+                            let is_default = dev.is_default;
+                            let is_muted = dev.muted;
                             card = card.child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().flex_1().min_w_0().child(dev.description.clone()))
-                                    .flex_wrap()
-                                    .child(self.button(
-                                        format!("mute-{title}-{}", dev.id),
-                                        if dev.muted { "Ativar" } else { "Silenciar" },
-                                        cx,
-                                        move |v, cx| {
-                                            let result = if input {
-                                                toggle_source_mute(&mute_name)
+                                    .min_h(px(44.))
+                                    .py(px(6.))
+                                    .when(di > 0, |d| d.border_t_1().border_color(p.raw.hairline))
+                                    .when(is_default, |d| {
+                                        d.child(
+                                            div()
+                                                .size(px(6.))
+                                                .rounded_full()
+                                                .bg(p.accent)
+                                                .flex_shrink_0(),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(13.))
+                                            .font_weight(if is_default {
+                                                FontWeight::SEMIBOLD
                                             } else {
-                                                toggle_sink_mute(&mute_name)
-                                            };
-                                            match result {
-                                                Ok(()) => v.refresh_data(ChoTab::Audio, cx),
-                                                Err(e) => v.show_toast(e, false, cx),
-                                            }
-                                        },
-                                    ))
-                                    .child(self.button(
-                                        format!("default-{title}-{}", dev.id),
-                                        label,
-                                        cx,
-                                        move |v, cx| {
-                                            let result = if input {
-                                                set_default_source(&name)
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(if is_muted { p.text_muted } else { p.text })
+                                            .truncate()
+                                            .child(dev.description.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(format!("mute-{title}-{}", dev.id))
+                                            .tab_index(0)
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .rounded(px(p.raw.radius_sm))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(if is_muted {
+                                                p.danger
                                             } else {
-                                                set_default_sink(&name)
-                                            };
-                                            if let Err(e) = result {
-                                                v.show_toast(e, false, cx);
+                                                p.border_subtle
+                                            })
+                                            .bg(if is_muted { p.danger_bg } else { p.bg })
+                                            .text_color(if is_muted { p.danger } else { p.text })
+                                            .text_size(px(11.5))
+                                            .hover(move |s| s.bg(p.hover).border_color(p.border))
+                                            .child(if is_muted { "Ativar" } else { "Silenciar" })
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                let result = if input {
+                                                    toggle_source_mute(&mute_name)
+                                                } else {
+                                                    toggle_sink_mute(&mute_name)
+                                                };
+                                                match result {
+                                                    Ok(()) => v.refresh_data(ChoTab::Audio, cx),
+                                                    Err(e) => v.show_toast(e, false, cx),
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(format!("default-{title}-{}", dev.id))
+                                            .tab_index(0)
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .rounded(px(p.raw.radius_sm))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(if is_default {
+                                                p.accent
                                             } else {
-                                                v.refresh_data(ChoTab::Audio, cx);
-                                            }
-                                        },
-                                    )),
+                                                p.border_subtle
+                                            })
+                                            .bg(if is_default { p.selected } else { p.bg })
+                                            .text_color(if is_default { p.accent } else { p.text })
+                                            .font_weight(if is_default {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_size(px(11.5))
+                                            .hover(move |s| s.bg(p.hover).border_color(p.border))
+                                            .child(if is_default { "✓ Padrão" } else { "Usar agora" })
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                let result = if input {
+                                                    set_default_source(&name)
+                                                } else {
+                                                    set_default_sink(&name)
+                                                };
+                                                if let Err(e) = result {
+                                                    v.show_toast(e, false, cx);
+                                                } else {
+                                                    v.refresh_data(ChoTab::Audio, cx);
+                                                }
+                                            })),
+                                    ),
                             );
                         }
                     }
@@ -1627,137 +1800,411 @@ impl ChoView {
                         .child(info("Reiniciar tem efeito imediato.".into()))
                         .child(self.services_panel(cx))
                 }
-                "Atalhos" | "Terminal" => {
-                    let target = if title == "Atalhos" {
-                        Some("okami-shortcuts")
-                    } else {
-                        crate::packages::terminal()
-                    };
-                    if let Some(term) = target {
+                "Atalhos" => {
+                    if let Some(cap_id) = &self.capturing_shortcut {
+                        let label = self
+                            .shortcuts
+                            .iter()
+                            .find(|e| e.id == cap_id)
+                            .map(|e| e.label)
+                            .unwrap_or("Atalho");
+                        card = card.child(okami_ui::widgets::inline_banner(
+                            format!(
+                                "Capturando atalho para \"{label}\": pressione a nova combinação (ex.: SUPER + SHIFT + K). Esc cancela · Backspace desativa."
+                            ),
+                            okami_ui::widgets::BannerTone::Info,
+                            &p.raw,
+                        ));
+                    }
+                    for (si, entry) in self.shortcuts.iter().enumerate() {
+                        let eid = entry.id;
+                        let capturing = self.capturing_shortcut.as_deref() == Some(eid);
+                        let combo_text = if capturing {
+                            "Pressione as teclas…".to_string()
+                        } else if entry.is_disabled() {
+                            "Não atribuído".to_string()
+                        } else {
+                            entry.combo.clone()
+                        };
+                        let show_reset = !entry.is_default();
+                        card = card.child(
+                            div()
+                                .id(("shortcut-row", si))
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_h(px(46.))
+                                .py(px(6.))
+                                .px(px(6.))
+                                .rounded(px(p.raw.radius_sm))
+                                .when(si > 0, |d| d.border_t_1().border_color(p.raw.hairline))
+                                .hover(move |s| s.bg(p.hover))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.text)
+                                                .child(entry.label),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(p.text_muted)
+                                                .child(entry.category),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .h(px(26.))
+                                        .px(px(9.))
+                                        .rounded(px(p.raw.radius_sm))
+                                        .flex()
+                                        .items_center()
+                                        .border_1()
+                                        .border_color(if capturing {
+                                            p.accent
+                                        } else {
+                                            p.border_subtle
+                                        })
+                                        .bg(if capturing {
+                                            p.selected
+                                        } else {
+                                            p.raw.surface_recessed
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(if capturing || !entry.is_disabled() {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::NORMAL
+                                        })
+                                        .text_color(if capturing {
+                                            p.accent
+                                        } else if entry.is_disabled() {
+                                            p.text_muted
+                                        } else {
+                                            p.text
+                                        })
+                                        .child(combo_text),
+                                )
+                                .child(
+                                    div()
+                                        .id(("remap-shortcut", si))
+                                        .tab_index(0)
+                                        .h(px(28.))
+                                        .px(px(10.))
+                                        .rounded(px(p.raw.radius_sm))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(if capturing {
+                                            p.accent
+                                        } else {
+                                            p.border_subtle
+                                        })
+                                        .bg(if capturing { p.selected } else { p.bg })
+                                        .text_color(if capturing { p.accent } else { p.text })
+                                        .text_size(px(11.5))
+                                        .hover(move |s| s.bg(p.hover).border_color(p.border))
+                                        .child(if capturing { "Cancelar" } else { "Remapear" })
+                                        .on_click(cx.listener(move |v, _, _, cx| {
+                                            if v.capturing_shortcut.as_deref() == Some(eid) {
+                                                v.capturing_shortcut = None;
+                                            } else {
+                                                v.capturing_shortcut = Some(eid.to_string());
+                                            }
+                                            cx.notify();
+                                        })),
+                                )
+                                .when(show_reset, |d| {
+                                    d.child(
+                                        div()
+                                            .id(("reset-shortcut", si))
+                                            .tab_index(0)
+                                            .size(px(28.))
+                                            .rounded(px(p.raw.radius_sm))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .bg(p.bg)
+                                            .text_color(p.text_muted)
+                                            .text_size(px(12.))
+                                            .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                            .child("↺")
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                if let Some(e) =
+                                                    v.shortcuts.iter_mut().find(|e| e.id == eid)
+                                                {
+                                                    e.combo = e.default_combo.to_string();
+                                                }
+                                                match crate::shortcuts::save_shortcuts_and_reload(
+                                                    &v.shortcuts,
+                                                ) {
+                                                    Ok(()) => v.show_toast(
+                                                        "Atalho restaurado para o padrão",
+                                                        true,
+                                                        cx,
+                                                    ),
+                                                    Err(err) => v.show_toast(err, false, cx),
+                                                }
+                                            })),
+                                    )
+                                }),
+                        );
+                    }
+                    card = card.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .pt(px(8.))
+                            .border_t_1()
+                            .border_color(p.raw.hairline)
+                            .child(self.tool_btn(
+                                "shortcuts-restore-all",
+                                "↺ Restaurar padrões",
+                                cx.listener(|v, _, _, cx| {
+                                    v.shortcuts = crate::shortcuts::default_shortcuts();
+                                    v.capturing_shortcut = None;
+                                    match crate::shortcuts::save_shortcuts_and_reload(&v.shortcuts)
+                                    {
+                                        Ok(()) => v.show_toast(
+                                            "✓ Atalhos restaurados e Hyprland recarregado",
+                                            true,
+                                            cx,
+                                        ),
+                                        Err(e) => v.show_toast(e, false, cx),
+                                    }
+                                }),
+                            ))
+                            .child(self.tool_btn(
+                                "shortcuts-open-lua",
+                                "Abrir okami_shortcuts.lua",
+                                cx.listener(|v, _, _, cx| {
+                                    if let Err(e) = crate::packages::edit_config("okami-shortcuts")
+                                    {
+                                        v.show_toast(e, false, cx);
+                                    }
+                                }),
+                            )),
+                    );
+                }
+                "Terminal" => {
+                    if let Some(term) = crate::packages::terminal() {
                         card = card
-                            .child(info(if title == "Atalhos" {
-                                "Hyprland · okami_shortcuts.lua".into()
-                            } else {
-                                term.into()
-                            }))
-                            .child(self.button(
-                                format!("config-{id}"),
+                            .child(info(term.into()))
+                            .child(self.tool_btn(
+                                "config-terminal",
                                 "Abrir configuração",
-                                cx,
-                                move |v, cx| {
+                                cx.listener(move |v, _, _, cx| {
                                     if let Err(e) = crate::packages::edit_config(term) {
                                         v.show_toast(e, false, cx);
                                     }
-                                },
+                                }),
                             ));
                     } else {
                         card = card.child(info("Terminal indisponível".into()));
                     }
                 }
                 "Tailscale" => {
-                    card = card
-                        .child(info(self.tailscale.clone()))
-                        .child("Preferências · tailscale set");
-                    let mut opts = div().flex().flex_wrap().gap_1();
-                    for (key, help, current, boolean) in &self.flags {
-                        let initial = current.clone().unwrap_or_default();
-                        let k = key.clone();
-                        opts = opts.child(self.button(
-                            format!("vpn-{key}"),
-                            key.clone(),
-                            cx,
-                            move |v, _| {
-                                v.net_editor = None;
-                                v.profile_action = None;
-                                v.flag = Some(k.clone());
-                                v.value = initial.clone();
-                            },
-                        ));
-                        if self.flag.as_ref() == Some(key) {
-                            let choices: &[&str] = if *boolean {
-                                &["true", "false"]
-                            } else if key == "exit-node" {
-                                &["", "auto:any"]
-                            } else if key == "relay-server-port" {
-                                &["", "0"]
-                            } else if key == "netfilter-mode" {
-                                &["on", "nodivert", "off"]
-                            } else {
-                                &[]
-                            };
-                            let mut row = div().flex().flex_wrap();
-                            for &val in choices {
-                                row = row.child(self.button(
-                                    format!("set-{val}"),
-                                    match val {
-                                        "" => "Desativar",
-                                        "auto:any" => "Automático",
-                                        "0" => "Porta automática",
-                                        "true" => "Ativar",
-                                        "false" => "Desativar",
-                                        _ => val,
-                                    },
-                                    cx,
-                                    move |v, _| v.value = val.into(),
-                                ));
-                            }
-                            card = card
-                                .child(info(help.clone()))
-                                .child(info(format!(
-                                    "Atual · {}",
-                                    current
-                                        .as_deref()
-                                        .map(|s| if s.is_empty() { "Não definido" } else { s })
-                                        .unwrap_or("Não informado pelo Tailscale")
-                                )))
-                                .child(row)
-                                .child(format!("--{key}={}│", self.value))
+                    let ts_lines: Vec<&str> = self
+                        .tailscale
+                        .lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.is_empty())
+                        .collect();
+                    let status_line = ts_lines.first().copied().unwrap_or("Tailscale");
+                    card = card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .py(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text)
+                                    .child(status_line.to_string()),
+                            )
+                            .child(self.tool_btn(
+                                "ts-toggle-adv",
+                                if self.tailscale_advanced {
+                                    "Ocultar opções CLI ▴"
+                                } else {
+                                    "Opções avançadas (CLI) ▾"
+                                },
+                                cx.listener(|v, _, _, cx| {
+                                    v.tailscale_advanced = !v.tailscale_advanced;
+                                    if !v.tailscale_advanced {
+                                        v.flag = None;
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    );
+                    for (li, line) in ts_lines.iter().skip(1).enumerate() {
+                        let online = line.starts_with('●');
+                        let clean = line.trim_start_matches(['●', '○', ' ']);
+                        card = card.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .min_h(px(34.))
+                                .py(px(4.))
+                                .when(li > 0, |d| d.border_t_1().border_color(p.raw.hairline))
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .child(self.button(
-                                            "cancel-vpn".into(),
-                                            "Cancelar",
-                                            cx,
-                                            |v, _| v.flag = None,
-                                        ))
-                                        .child(self.button(
-                                            "review-vpn".into(),
-                                            "Revisar no terminal",
-                                            cx,
-                                            |v, cx| {
-                                                if let Some(key) = &v.flag {
-                                                    if (key == "relay-server-port"
-                                                        && !v.value.is_empty()
-                                                        && v.value.parse::<u16>().is_err())
-                                                        || (v
-                                                            .flags
-                                                            .iter()
-                                                            .any(|(k, _, _, b)| k == key && *b)
-                                                            && !matches!(
-                                                                v.value.as_str(),
-                                                                "true" | "false"
-                                                            ))
-                                                    {
-                                                        v.show_toast(
-                                                            "Escolha um valor válido",
-                                                            false,
-                                                            cx,
-                                                        );
-                                                        return;
-                                                    }
-                                                    match crate::tailscale::review(key, &v.value) {
-                                                        Ok(()) => v.flag = None,
-                                                        Err(e) => v.show_toast(e, false, cx),
-                                                    }
-                                                }
-                                            },
-                                        )),
-                                );
-                        }
+                                        .size(px(6.5))
+                                        .rounded_full()
+                                        .bg(if online { p.ok } else { p.text_muted }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(if online { p.text } else { p.text_muted })
+                                        .child(clean.to_string()),
+                                ),
+                        );
                     }
-                    card = card.child(opts);
+                    if self.tailscale_advanced {
+                        let mut opts = div().flex().flex_wrap().gap(px(6.)).pt(px(6.));
+                        for (key, help, current, boolean) in &self.flags {
+                            let initial = current.clone().unwrap_or_default();
+                            let k = key.clone();
+                            let active = self.flag.as_ref() == Some(key);
+                            opts = opts.child(
+                                div()
+                                    .id(format!("vpn-{key}"))
+                                    .tab_index(0)
+                                    .h(px(26.))
+                                    .px(px(8.))
+                                    .rounded(px(p.raw.radius_sm))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .border_1()
+                                    .border_color(if active {
+                                        p.accent
+                                    } else {
+                                        p.border_subtle
+                                    })
+                                    .bg(if active { p.selected } else { p.bg })
+                                    .text_color(if active { p.accent } else { p.text_muted })
+                                    .text_size(px(11.))
+                                    .hover(move |s| s.bg(p.hover).text_color(p.text))
+                                    .child(key.clone())
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.net_editor = None;
+                                        v.profile_action = None;
+                                        v.flag = Some(k.clone());
+                                        v.value = initial.clone();
+                                        cx.notify();
+                                    })),
+                            );
+                            if active {
+                                let choices: &[&str] = if *boolean {
+                                    &["true", "false"]
+                                } else if key == "exit-node" {
+                                    &["", "auto:any"]
+                                } else if key == "relay-server-port" {
+                                    &["", "0"]
+                                } else if key == "netfilter-mode" {
+                                    &["on", "nodivert", "off"]
+                                } else {
+                                    &[]
+                                };
+                                let mut row = div().flex().flex_wrap().gap(px(6.));
+                                for &val in choices {
+                                    row = row.child(self.button(
+                                        format!("set-{val}"),
+                                        match val {
+                                            "" => "Desativar",
+                                            "auto:any" => "Automático",
+                                            "0" => "Porta automática",
+                                            "true" => "Ativar",
+                                            "false" => "Desativar",
+                                            _ => val,
+                                        },
+                                        cx,
+                                        move |v, _| v.value = val.into(),
+                                    ));
+                                }
+                                card = card
+                                    .child(info(help.clone()))
+                                    .child(info(format!(
+                                        "Atual · {}",
+                                        current
+                                            .as_deref()
+                                            .map(|s| if s.is_empty() { "Não definido" } else { s })
+                                            .unwrap_or("Não informado pelo Tailscale")
+                                    )))
+                                    .child(row)
+                                    .child(format!("--{key}={}│", self.value))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .gap(px(6.))
+                                            .child(self.tool_btn(
+                                                "cancel-vpn",
+                                                "Cancelar",
+                                                cx.listener(|v, _, _, cx| {
+                                                    v.flag = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(self.tool_btn(
+                                                "review-vpn",
+                                                "Revisar no terminal",
+                                                cx.listener(|v, _, _, cx| {
+                                                    if let Some(key) = &v.flag {
+                                                        if (key == "relay-server-port"
+                                                            && !v.value.is_empty()
+                                                            && v.value.parse::<u16>().is_err())
+                                                            || (v
+                                                                .flags
+                                                                .iter()
+                                                                .any(|(k, _, _, b)| k == key && *b)
+                                                                && !matches!(
+                                                                    v.value.as_str(),
+                                                                    "true" | "false"
+                                                                ))
+                                                        {
+                                                            v.show_toast(
+                                                                "Escolha um valor válido",
+                                                                false,
+                                                                cx,
+                                                            );
+                                                            return;
+                                                        }
+                                                        match crate::tailscale::review(
+                                                            key, &v.value,
+                                                        ) {
+                                                            Ok(()) => v.flag = None,
+                                                            Err(e) => v.show_toast(e, false, cx),
+                                                        }
+                                                    }
+                                                }),
+                                            )),
+                                    );
+                            }
+                        }
+                        card = card.child(opts);
+                    }
                 }
                 "Pacotes" => {
                     card =
@@ -1777,58 +2224,220 @@ impl ChoView {
                 }
                 _ => {}
             }
-            if group == 7 {
-                let read = |path: &str| std::fs::read_to_string(path).unwrap_or_default();
-                let cpu = read("/proc/cpuinfo");
-                let mem = read("/proc/meminfo");
-                let field = |text: &str, k: &str| {
-                    text.lines()
-                        .find(|l| l.starts_with(k))
-                        .and_then(|l| l.split_once(':'))
-                        .map(|(_, s)| s.trim().to_owned())
-                        .unwrap_or_default()
-                };
+            if group == 7 && title == "Sistema" {
+                let user = std::env::var("USER").unwrap_or_else(|_| "user".into());
+                let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| "Hyprland".into());
+                let session = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| "wayland".into());
+                let shell_full = std::env::var("SHELL").unwrap_or_default();
+                let shell_name = std::path::Path::new(&shell_full)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("sh")
+                    .to_string();
+                let active_theme = self
+                    .board
+                    .themes
+                    .iter()
+                    .find(|t| t.id == self.theme_reg.global)
+                    .map(|t| t.name.clone())
+                    .unwrap_or_else(|| self.theme_reg.global.clone());
+                let ff_rows = vec![
+                    ("OS", b.system_name.clone()),
+                    ("Kernel", b.sys_info.kernel.clone()),
+                    ("WM", format!("{desktop} ({session})")),
+                    ("Suíte", format!("Okami {}", env!("CARGO_PKG_VERSION"))),
+                    ("Shell", shell_name),
+                    ("CPU", b.sys_info.cpu.clone()),
+                    ("Memória", b.sys_info.mem_gib.clone()),
+                    ("Tema", active_theme.clone()),
+                ];
+                let copy_blob = format!(
+                    "{user}@{}\n{}\n",
+                    b.sys_info.hostname,
+                    ff_rows
+                        .iter()
+                        .map(|(k, v)| format!("{k:<9} {v}"))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                const WOLF_ART: [&str; 9] = [
+                    "   /\\      /\\   ",
+                    "  /  \\____/  \\  ",
+                    " /  /      \\  \\ ",
+                    "/  (  ●  ●  )  \\",
+                    "\\   \\  /\\  /   /",
+                    " \\   \\____/   / ",
+                    "  \\   \\__/   /  ",
+                    "   \\________/   ",
+                    "    狼 OKAMI    ",
+                ];
+                let wolf_box = div()
+                    .flex_shrink_0()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(p.raw.radius_sm))
+                    .bg(p.raw.surface_recessed)
+                    .border_1()
+                    .border_color(p.raw.hairline)
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(1.))
+                    .font_family("JetBrains Mono")
+                    .children(WOLF_ART.iter().enumerate().map(|(li, line)| {
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(if li == 8 {
+                                FontWeight::BOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if li == 3 || li == 8 {
+                                p.accent
+                            } else {
+                                p.text
+                            })
+                            .whitespace_nowrap()
+                            .child(*line)
+                    }));
+
+                let mut info_col = div()
+                    .flex_1()
+                    .min_w(px(240.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .pb(px(6.))
+                            .mb(px(2.))
+                            .border_b_1()
+                            .border_color(p.raw.hairline)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::BOLD)
+                                    .child(div().text_color(p.accent).child(user.clone()))
+                                    .child(div().text_color(p.text_muted).child("@"))
+                                    .child(
+                                        div()
+                                            .text_color(p.accent)
+                                            .child(b.sys_info.hostname.clone()),
+                                    ),
+                            )
+                            .child(self.tool_btn(
+                                "copy-fastfetch",
+                                "Copiar",
+                                cx.listener(move |v, _, _, cx| {
+                                    if let Ok(mut child) = Command::new("wl-copy")
+                                        .stdin(Stdio::piped())
+                                        .stdout(Stdio::null())
+                                        .stderr(Stdio::null())
+                                        .spawn()
+                                    {
+                                        if let Some(mut stdin) = child.stdin.take() {
+                                            use std::io::Write;
+                                            let _ = stdin.write_all(copy_blob.as_bytes());
+                                        }
+                                        let _ = child.wait();
+                                        v.show_toast("✓ Informações copiadas", true, cx);
+                                    }
+                                }),
+                            )),
+                    );
+
+                for (k, v) in ff_rows {
+                    info_col = info_col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(74.))
+                                    .flex_shrink_0()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.raw.text_tertiary)
+                                    .child(k),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .text_color(p.text)
+                                    .child(v),
+                            ),
+                    );
+                }
+
+                // Swatches da paleta ativa (estilo barra de cores do fastfetch)
+                info_col = info_col.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .pt(px(8.))
+                        .children(
+                            [
+                                p.rail,
+                                p.bg,
+                                p.surface_alt,
+                                p.text_muted,
+                                p.text,
+                                p.accent,
+                                p.ok,
+                                p.warn,
+                                p.danger,
+                            ]
+                            .into_iter()
+                            .map(|c| {
+                                div()
+                                    .size(px(15.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(p.raw.hairline)
+                                    .bg(c)
+                            }),
+                        ),
+                );
+
+                card = card.child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(16.))
+                        .py(px(6.))
+                        .child(wolf_box)
+                        .child(info_col),
+                );
+            } else if group == 7 {
                 let rows = match title {
                     "Usuário" => vec![
+                        ("Usuário", std::env::var("USER").unwrap_or_default()),
                         ("Shell", std::env::var("SHELL").unwrap_or_default()),
                         ("Idioma", std::env::var("LANG").unwrap_or_default()),
                         (
                             "Sessão",
                             std::env::var("XDG_SESSION_TYPE").unwrap_or_default(),
                         ),
-                    ],
-                    "Sistema" => vec![
-                        ("Kernel", read("/proc/sys/kernel/osrelease")),
-                        ("Processador", field(&cpu, "model name")),
                         (
-                            "Memória",
-                            format!(
-                                "{:.1} GiB",
-                                field(&mem, "MemTotal")
-                                    .split_whitespace()
-                                    .next()
-                                    .unwrap_or("0")
-                                    .parse::<f64>()
-                                    .unwrap_or_default()
-                                    / 1048576.
-                            ),
-                        ),
-                        (
-                            "Atividade",
-                            format!(
-                                "{} min",
-                                read("/proc/uptime")
-                                    .split('.')
-                                    .next()
-                                    .unwrap_or("0")
-                                    .parse::<u64>()
-                                    .unwrap_or_default()
-                                    / 60
-                            ),
+                            "Desktop",
+                            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
                         ),
                     ],
                     _ => vec![
-                        ("Tema", self.theme_reg.global.clone()),
+                        ("Versão", format!("Okami {}", env!("CARGO_PKG_VERSION"))),
+                        ("Tema ativo", self.theme_reg.global.clone()),
                         ("Aplicativos", AppId::ALL.len().to_string()),
                         (
                             "Configuração",
@@ -1836,14 +2445,31 @@ impl ChoView {
                         ),
                     ],
                 };
-                for (key, val) in rows {
-                    card = card.child(info(key.into())).child(val.trim().to_owned());
+                for (ri, (key, val)) in rows.into_iter().enumerate() {
+                    card = card.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .min_h(px(38.))
+                            .py(px(6.))
+                            .when(ri > 0, |d| d.border_t_1().border_color(p.raw.hairline))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(p.text_muted)
+                                    .child(key),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(val.trim().to_owned()),
+                            ),
+                    );
                 }
-            }
-            if title == "Usuário" {
-                card = card
-                    .child(std::env::var("USER").unwrap_or_default())
-                    .child(std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default());
             }
             if title == "Teclado" {
                 card = card.child(self.button(
@@ -1857,112 +2483,382 @@ impl ChoView {
                     },
                 ));
             }
-            if title == "Sobre" {
-                card = card.child(format!("Okami {}", env!("CARGO_PKG_VERSION")));
-            }
             if title == "Aparência" && (all || shown.contains(&"Tema")) {
-                let mut swatches = div().flex().flex_wrap().gap_1().py_2();
-                for (idx, t) in b.themes.iter().enumerate() {
-                    if !all && palette_match && !t.name.to_lowercase().contains(&query) {
-                        continue;
+                let filtered: Vec<(usize, &ThemeSpec)> = b
+                    .themes
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, t)| {
+                        all || !palette_match || t.name.to_lowercase().contains(&query)
+                    })
+                    .collect();
+                let cols = if width >= 660. { 3 } else { 2 };
+                let mut grid = div().flex().flex_col().gap(px(8.)).py_2();
+                for chunk in filtered.chunks(cols) {
+                    let mut row = div().flex().items_stretch().gap(px(8.));
+                    for &(idx, t) in chunk {
+                        let selected = b.get("Tema") == Some(idx as i32);
+                        row = row.child(
+                            div()
+                                .id(("swatch", idx))
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(t.card_radius.min(9.)))
+                                .overflow_hidden()
+                                .bg(rgb(t.bg))
+                                .border_1()
+                                .border_color(rgb(if selected { t.accent } else { t.border }))
+                                .hover(move |s| s.border_color(rgb(t.accent)))
+                                .flex()
+                                .flex_col()
+                                // Mini barra superior (`rail`) + selo Hanko (`accent`)
+                                .child(
+                                    div()
+                                        .h(px(14.))
+                                        .px(px(8.))
+                                        .bg(rgb(t.rail))
+                                        .border_b_1()
+                                        .border_color(rgb(t.border_subtle))
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(4.))
+                                                .child(
+                                                    div()
+                                                        .size(px(5.))
+                                                        .rounded(px(if t.is_editorial { 1. } else { 99. }))
+                                                        .bg(rgb(t.accent)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .w(px(22.))
+                                                        .h(px(3.))
+                                                        .rounded_full()
+                                                        .bg(rgb(t.text_muted)),
+                                                ),
+                                        )
+                                        .when(selected, |d| {
+                                            d.child(
+                                                div()
+                                                    .text_size(px(9.5))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(rgb(t.accent))
+                                                    .child("✓"),
+                                            )
+                                        }),
+                                )
+                                // Corpo da mini-folha editorial
+                                .child(
+                                    div()
+                                        .p(px(8.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(t.text))
+                                                .truncate()
+                                                .child(t.name.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(t.text_muted))
+                                                        .truncate()
+                                                        .child(if t.is_editorial {
+                                                            "Editorial · Sumi-e"
+                                                        } else if t.is_dark() {
+                                                            "Escuro"
+                                                        } else {
+                                                            "Claro"
+                                                        }),
+                                                )
+                                                .child(
+                                                    div().flex().gap(px(3.)).children(
+                                                        [t.surface, t.text, t.accent, t.ok]
+                                                            .into_iter()
+                                                            .map(|c| {
+                                                                div()
+                                                                    .size(px(8.))
+                                                                    .rounded_full()
+                                                                    .bg(rgb(c))
+                                                            }),
+                                                    ),
+                                                ),
+                                        ),
+                                )
+                                .on_click(cx.listener(move |v, _, _, cx| {
+                                    if v.board.base.get("Tema") == Some(&(idx as i32)) {
+                                        v.board.draft.remove("Tema");
+                                    } else {
+                                        v.board.draft.insert("Tema", idx as i32);
+                                    }
+                                    cx.notify();
+                                })),
+                        );
                     }
-                    let selected = b.get("Tema") == Some(idx as i32);
-                    swatches = swatches.child(
+                    // Preenche colunas sobrando para manter alinhamento geométrico perfeito
+                    for _ in chunk.len()..cols {
+                        row = row.child(div().flex_1().min_w_0());
+                    }
+                    grid = grid.child(row);
+                }
+                card = card.child(grid);
+
+                // Controles diretos de Transparência/Opacidade, Blur e Som de folha Washi ao abrir apps
+                let app_cfg = okami_core::appearance::load_appearance();
+                let op_pct = app_cfg.opacity_pct;
+                let blur_on = app_cfg.blur;
+                let sfx_on = app_cfg.app_sound;
+                card = card
+                    .child(
                         div()
-                            .id(("swatch", idx))
-                            .tab_index(0)
-                            .cursor_pointer()
-                            .w(gpui::relative(if width >= 980. {
-                                0.242
-                            } else if width >= 620. {
-                                0.322
-                            } else {
-                                0.48
-                            }))
-                            .min_h(px(60.))
-                            .p_2()
+                            .id("surface-opacity-row")
+                            .min_h(px(44.))
+                            .px(px(6.))
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(p.raw.hairline)
                             .flex()
-                            .flex_col()
+                            .items_center()
                             .justify_between()
-                            .gap_1()
-                            .rounded_md()
-                            .bg(rgb(t.bg))
-                            .border_1()
-                            .border_color(rgb(if selected { t.accent } else { t.border }))
-                            .text_color(rgb(t.text))
-                            .text_size(px(12.))
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("Opacidade das superfícies"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.text_muted)
+                                            .child("Controla a transparência de janelas e popups (80%–100%)"),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .justify_between()
-                                    .child(t.name.clone())
-                                    .when(selected, |d| {
-                                        d.child(div().text_color(rgb(t.accent)).child("✓"))
-                                    }),
+                                    .gap_1()
+                                    .px(px(4.))
+                                    .py(px(2.))
+                                    .rounded(px(p.raw.radius_sm))
+                                    .bg(p.raw.surface_recessed)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .child(self.button(
+                                        "surface-opacity-dn".into(),
+                                        "−",
+                                        cx,
+                                        move |v, cx| {
+                                            let mut cfg = okami_core::appearance::load_appearance();
+                                            cfg.opacity_pct = cfg.opacity_pct.saturating_sub(2).max(80);
+                                            if let Err(e) = okami_core::appearance::save_appearance(&cfg) {
+                                                v.show_toast(e.to_string(), false, cx);
+                                            }
+                                        },
+                                    ))
+                                    .child(
+                                        div()
+                                            .min_w(px(48.))
+                                            .text_center()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child(format!("{op_pct}%")),
+                                    )
+                                    .child(self.button(
+                                        "surface-opacity-up".into(),
+                                        "+",
+                                        cx,
+                                        move |v, cx| {
+                                            let mut cfg = okami_core::appearance::load_appearance();
+                                            cfg.opacity_pct = (cfg.opacity_pct + 2).min(100);
+                                            if let Err(e) = okami_core::appearance::save_appearance(&cfg) {
+                                                v.show_toast(e.to_string(), false, cx);
+                                            }
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("surface-blur-row")
+                            .min_h(px(44.))
+                            .px(px(6.))
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(p.raw.hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("Desfoque de fundo (Blur)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.text_muted)
+                                            .child("Preferência de desfoque translúcido da suíte"),
+                                    ),
                             )
                             .child(
-                                div().flex().gap_1().children(
-                                    [t.surface_alt, t.text_muted, t.text, t.accent, t.danger]
-                                        .into_iter()
-                                        .map(|c| div().size(px(11.)).rounded_full().bg(rgb(c))),
-                                ),
+                                okami_ui::widgets::toggle_switch("surface-blur-toggle", blur_on, &p.raw)
+                                    .tab_index(0)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        let mut cfg = okami_core::appearance::load_appearance();
+                                        cfg.blur = !cfg.blur;
+                                        if let Err(e) = okami_core::appearance::save_appearance(&cfg) {
+                                            v.show_toast(e.to_string(), false, cx);
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("surface-sfx-row")
+                            .min_h(px(44.))
+                            .px(px(6.))
+                            .py(px(6.))
+                            .border_t_1()
+                            .border_color(p.raw.hairline)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text)
+                                            .child("Som ao abrir aplicativos (papel washi)"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(p.text_muted)
+                                            .child("Micro-efeito orgânico tipo folha sendo rasgada"),
+                                    ),
                             )
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                if v.board.base.get("Tema") == Some(&(idx as i32)) {
-                                    v.board.draft.remove("Tema");
-                                } else {
-                                    v.board.draft.insert("Tema", idx as i32);
-                                }
-                                cx.notify();
-                            })),
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(self.tool_btn(
+                                        "test-washi-sfx",
+                                        "Testar",
+                                        cx.listener(|_, _, _, _| {
+                                            okami_core::sound::play_paper_sfx(true);
+                                        }),
+                                    ))
+                                    .child(
+                                        okami_ui::widgets::toggle_switch("surface-sfx-toggle", sfx_on, &p.raw)
+                                            .tab_index(0)
+                                            .on_click(cx.listener(move |v, _, _, cx| {
+                                                let mut cfg = okami_core::appearance::load_appearance();
+                                                cfg.app_sound = !cfg.app_sound;
+                                                if cfg.app_sound {
+                                                    okami_core::sound::play_paper_sfx(true);
+                                                }
+                                                if let Err(e) = okami_core::appearance::save_appearance(&cfg) {
+                                                    v.show_toast(e.to_string(), false, cx);
+                                                }
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
                     );
-                }
-                card = card.child(swatches);
             }
-            for key in shown {
-                if key == "Tema" {
-                    continue;
-                }
+            let shown_opts: Vec<_> = shown.into_iter().filter(|k| *k != "Tema").collect();
+            for (oi, key) in shown_opts.into_iter().enumerate() {
+                let is_draft = b.draft.contains_key(key);
+                let is_bool = b.get(key).is_some() && matches!(b.label(key).as_str(), "Sim" | "Não");
                 let mut row = div()
-                    .min_h(px(40. + (spacing - 8.).max(0.) * 0.8))
+                    .id(("opt-row", id * 100 + oi))
+                    .relative()
+                    .min_h(px(46. + (spacing - 10.).max(0.) * 0.5))
+                    .px(px(6.))
+                    .py(px(6.))
+                    .rounded(px(p.raw.radius_sm))
                     .flex()
                     .items_center()
-                    .border_t_1()
-                    .border_color(p.border_subtle)
+                    .gap_3()
+                    .when(oi > 0, |d| d.border_t_1().border_color(p.raw.hairline))
+                    .when(b.get(key).is_some(), |d| {
+                        d.hover(move |s| s.bg(p.hover))
+                    })
+                    .when(is_draft, |d| {
+                        d.child(
+                            div()
+                                .w(px(2.5))
+                                .h(px(20.))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .flex_shrink_0(),
+                        )
+                    })
                     .child(
                         div()
                             .flex_1()
-                            .text_color(if b.draft.contains_key(key) {
-                                p.accent
+                            .min_w_0()
+                            .text_size(px(13.))
+                            .font_weight(if is_draft {
+                                FontWeight::SEMIBOLD
                             } else {
-                                p.text
+                                FontWeight::MEDIUM
                             })
-                            .child(format!(
-                                "{}{key}",
-                                if b.draft.contains_key(key) {
-                                    "● "
-                                } else {
-                                    ""
-                                }
-                            )),
+                            .text_color(if is_draft { p.accent } else { p.text })
+                            .child(key),
                     );
                 if b.get(key).is_none() {
-                    row = row.child("Indisponível");
-                } else if matches!(b.label(key).as_str(), "Sim" | "Não") {
+                    row = row.child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.text_muted)
+                            .child("Indisponível"),
+                    );
+                } else if is_bool {
                     let on = b.get(key) == Some(1);
                     row = row.child(
                         div()
-                            .id(key)
-                            .tab_index(0)
-                            .cursor_pointer()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .min_h(px(40.))
-                            .px_1()
-                            .rounded_md()
-                            .focus_visible(move |s| s.bg(p.selected))
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -1970,102 +2866,67 @@ impl ChoView {
                                     .child(b.label(key)),
                             )
                             .child(
-                                div()
-                                    .w(px(36.))
-                                    .h(px(20.))
-                                    .rounded_full()
-                                    .flex()
-                                    .items_center()
-                                    .px(px(3.))
-                                    .when(on, |d| d.justify_end())
-                                    .bg(if on { p.accent } else { p.border })
-                                    .child(div().size(px(14.)).rounded_full().bg(if on {
-                                        p.accent_fg
-                                    } else {
-                                        p.text
+                                okami_ui::widgets::toggle_switch(key, on, &p.raw)
+                                    .tab_index(0)
+                                    .on_click(cx.listener(move |v, _, _, cx| {
+                                        v.board.step(key, 1);
+                                        cx.notify();
                                     })),
-                            )
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.board.step(key, 1);
-                                cx.notify();
-                            })),
+                            ),
                     );
                 } else {
-                    row = row
-                        .child(self.button(format!("{key}-"), "−", cx, move |v, _| {
-                            v.board.step(key, -1)
-                        }))
-                        .child(
-                            div()
-                                .rounded_md()
-                                .px_1()
-                                .when(key == "Tema", |d| {
-                                    let spec = &b.themes[b.get(key).unwrap_or_default() as usize];
-                                    d.bg(rgb(spec.bg)).text_color(rgb(spec.text))
-                                })
-                                .child(b.label(key)),
-                        )
-                        .child(
-                            self.button(format!("{key}+"), "+", cx, move |v, _| {
-                                v.board.step(key, 1)
-                            }),
-                        );
+                    row = row.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .px(px(4.))
+                            .py(px(2.))
+                            .rounded(px(p.raw.radius_sm))
+                            .bg(p.raw.surface_recessed)
+                            .border_1()
+                            .border_color(p.border_subtle)
+                            .child(self.button(format!("{key}-"), "−", cx, move |v, _| {
+                                v.board.step(key, -1)
+                            }))
+                            .child(
+                                div()
+                                    .min_w(px(56.))
+                                    .px_2()
+                                    .text_center()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text)
+                                    .child(b.label(key)),
+                            )
+                            .child(
+                                self.button(format!("{key}+"), "+", cx, move |v, _| {
+                                    v.board.step(key, 1)
+                                }),
+                            ),
+                    );
                 }
                 card = card.child(row);
             }
-            wides.push(wide(title));
-            cards.push(card);
-        }
-        if cards.is_empty() {
-            return page.child(
-                div()
-                    .text_color(p.text_muted)
-                    .child("Nenhum ajuste encontrado. Limpe a busca para voltar."),
-            );
-        }
-        if query.is_empty() && units >= 4 && matches!(b.group, 0 | 1 | 2 | 4 | 5 | 6 | 7) {
-            let mut left = div().flex().flex_col().gap(px(spacing)).flex_1().min_w_0();
-            let mut right = div().flex().flex_col().gap(px(spacing)).flex_1().min_w_0();
-            for (i, c) in cards.into_iter().enumerate() {
-                let first = match b.group {
-                    2 => i == 0,
-                    5 => i == 0,
-                    7 => i != 1,
-                    4 => i != 2,
-                    _ => i % 2 == 0,
-                };
-                if first {
-                    left = left.child(c)
-                } else {
-                    right = right.child(c)
-                }
-            }
-            return page.child(
+            sections.push(
                 div()
                     .flex()
-                    .items_start()
-                    .gap(px(spacing))
-                    .flex_shrink_0()
-                    .child(left)
-                    .child(right),
+                    .flex_col()
+                    .child(section_heading)
+                    .child(card),
             );
         }
-        let mut iter = cards.into_iter().zip(fit_spans(&wides, units)).peekable();
-        while iter.peek().is_some() {
-            let mut row = div().flex().items_start().gap(px(spacing)).flex_shrink_0();
-            let mut used = 0;
-            while used < units {
-                let Some((card, span)) = iter.next() else {
-                    break;
-                };
-                used += span;
-                let mut column = div().flex_1().min_w_0().child(card);
-                column.style().flex_grow = Some(span as f32);
-                row = row.child(column);
-            }
-            page = page.child(row);
+        if sections.is_empty() {
+            return page.child(col.child(okami_ui::widgets::inline_banner(
+                "Nenhum ajuste encontrado. Limpe a busca para voltar.",
+                okami_ui::widgets::BannerTone::Info,
+                &p.raw,
+            )));
         }
-        page
+        for section in sections {
+            col = col.child(section);
+        }
+        page.child(col)
     }
 }
 #[cfg(test)]

@@ -27,7 +27,32 @@ use crate::config::{
 };
 use crate::theme::Palette;
 
-const WIDE_W: f32 = 948.0;
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum AppsPage {
+    #[default]
+    Browse,
+    Favorites,
+    Categories,
+}
+
+impl AppsPage {
+    fn managing(self) -> bool {
+        self != Self::Browse
+    }
+
+    fn width(self) -> f32 {
+        COMPACT_W
+    }
+}
+
+#[test]
+fn apps_start_compact_and_stay_compact_while_organizing() {
+    assert!(!AppsPage::default().managing());
+    for page in [AppsPage::default(), AppsPage::Favorites, AppsPage::Categories] {
+        assert_eq!(page.width(), 520.0);
+    }
+}
+
 const COMPACT_W: f32 = 520.0;
 const APPS_H: f32 = 580.0;
 
@@ -174,9 +199,8 @@ struct MadoView {
 
     search_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     query: String,
-    is_compact: bool,
     filter: Option<AppCategory>,
-    managing: bool,
+    page: AppsPage,
     selected_idx: usize,
     all_scroll: UniformListScrollHandle,
     cat_scroll: UniformListScrollHandle,
@@ -238,9 +262,8 @@ impl MadoView {
             active_category: AppCategory::Jogos,
             search_cancel: Default::default(),
             query: String::new(),
-            is_compact: false,
             filter: None,
-            managing: false,
+            page: AppsPage::default(),
             selected_idx: 0,
             all_scroll: UniformListScrollHandle::new(),
             cat_scroll: UniformListScrollHandle::new(),
@@ -265,7 +288,6 @@ impl MadoView {
                 }
             }
             view.rebuild_app_lists();
-            view.is_compact=true;
         } else if mode == MadoMode::Clipboard {
             view.rebuild_clip_filter();
             view.update_clip_preview();
@@ -318,7 +340,7 @@ impl MadoView {
                         .parent()
                         .map(|p| p.display().to_string())
                         .unwrap_or_else(|| "/".into());
-                    view.all_apps.push(AppEntry{id:format!("path:{full}"),name:format!("{name}  ·  {parent_txt}"),generic:String::new(),comment:String::new(),exec:String::new(),working_dir:None,terminal:false,category:AppCategory::Sistema,icon:if dir{"DIR"}else{"ARQ"},keywords:String::new()});
+                    view.all_apps.push(AppEntry{id:format!("path:{full}"),name:format!("{name}  ·  {parent_txt}"),generic:String::new(),comment:String::new(),exec:String::new(),working_dir:None,terminal:false,desktop_icon:Default::default(),category:AppCategory::Sistema,icon:if dir{"DIR"}else{"ARQ"},keywords:String::new()});
                 }
                 cx.notify();
             });
@@ -390,30 +412,11 @@ impl MadoView {
             .and_then(|e| decode_cliphist_image_to_tmp(&e.id, &e.raw_line));
     }
 
-    fn sync_apps_window_width(&mut self, window: &mut Window) {
-        if self.mode != MadoMode::Apps {
-            return;
+    fn finish_launch(&mut self, result: Result<(), String>, window: &mut Window) {
+        match result {
+            Ok(()) => window.remove_window(),
+            Err(error) => self.toast = Some((error, true)),
         }
-        let want_compact = !self.managing;
-        if want_compact == self.is_compact {
-            return;
-        }
-        self.is_compact = want_compact;
-        let target_w = if want_compact { COMPACT_W } else { WIDE_W };
-        window.resize(size(px(target_w), px(APPS_H)));
-        self.resize_moldura(target_w);
-    }
-
-    fn resize_moldura(&self,target_w:f32){
-        let pid = std::process::id();
-        let w_int = target_w as u32;
-        let h_int = APPS_H as u32;
-        let lua = format!(
-            "hl.dispatch(hl.dsp.window.resize({{ exact = true, x = {w_int}, y = {h_int}, window = \"pid:{pid}\" }}))"
-        );
-        std::thread::spawn(move || {
-            let _ = okami_core::wm::default_backend().eval_config(&lua);
-        });
     }
 
     fn launch_by_id(&mut self, app_id: &str, window: &mut Window) {
@@ -424,13 +427,15 @@ impl MadoView {
             return;
         }
         if let Some(app) = self.all_apps.iter().find(|a| a.id == app_id).cloned() {
-            self.config.record_launch(&app.id);
+
             let launched=launch_app(&app);
             okami_core::diagnostics::record(okami_core::diagnostics::Event::Launch,launched.is_err().then_some(-1));
-            match launched {
-                Ok(()) => window.remove_window(),
-                Err(e) => self.toast = Some((e, true)),
+            if launched.is_ok() {
+                self.config.record_launch(&app.id);
             }
+            self.finish_launch(launched, window);
+        } else {
+            self.toast = Some(("Aplicativo indisponível".into(), true));
         }
     }
 
@@ -454,10 +459,7 @@ impl MadoView {
     hyprctl eval "hl.dispatch(hl.dsp.focus({ window = 'class:com[.]t3tools[.]T3Code' }))" && exit 0
 fi
 exec gtk-launch com.t3tools.T3Code"#;
-        match spawn_detached("/bin/sh", &["-c", command]) {
-            Ok(()) => window.remove_window(),
-            Err(_) => self.rail_hint = Some("Erro ao abrir o T3 Code".into()),
-        }
+        self.finish_launch(spawn_detached("/bin/sh", &["-c", command]), window);
         cx.notify();
     }
 
@@ -520,7 +522,6 @@ exec gtk-launch com.t3tools.T3Code"#;
             } else if !self.query.is_empty() {
                 self.query.clear();
                 self.rebuild_app_lists(); self.search_files(cx);
-                self.sync_apps_window_width(window);
             } else {
                 window.remove_window();
             }
@@ -530,10 +531,16 @@ exec gtk-launch com.t3tools.T3Code"#;
 
         self.context_menu = None;
 
+        let in_category = self.page == AppsPage::Categories && self.query.is_empty();
+        let (items, scroll) = if in_category {
+            (&self.category_indices, &self.cat_scroll)
+        } else {
+            (&self.filtered_indices, &self.all_scroll)
+        };
         if key == "down" {
-            if !self.filtered_indices.is_empty() {
-                self.selected_idx = (self.selected_idx + 1).min(self.filtered_indices.len() - 1);
-                self.all_scroll
+            if !items.is_empty() {
+                self.selected_idx = (self.selected_idx + 1).min(items.len() - 1);
+                scroll
                     .scroll_to_item(self.selected_idx, ScrollStrategy::Nearest);
             }
             cx.notify();
@@ -541,7 +548,7 @@ exec gtk-launch com.t3tools.T3Code"#;
         }
         if key == "up" {
             self.selected_idx = self.selected_idx.saturating_sub(1);
-            self.all_scroll
+            scroll
                 .scroll_to_item(self.selected_idx, ScrollStrategy::Nearest);
             cx.notify();
             return;
@@ -552,7 +559,7 @@ exec gtk-launch com.t3tools.T3Code"#;
                 window.remove_window();
                 return;
             }
-            if let Some(&idx) = self.filtered_indices.get(self.selected_idx) {
+            if let Some(&idx) = items.get(self.selected_idx) {
                 let id = self.all_apps[idx].id.clone();
                 self.launch_by_id(&id, window);
             }
@@ -563,7 +570,6 @@ exec gtk-launch com.t3tools.T3Code"#;
             erase(&mut self.query, mods.control, key == "u");
             self.selected_idx = 0;
             self.rebuild_app_lists(); self.search_files(cx);
-            self.sync_apps_window_width(window);
             cx.notify();
             return;
         }
@@ -590,7 +596,6 @@ exec gtk-launch com.t3tools.T3Code"#;
                     self.query.push_str(ch);
                     self.selected_idx = 0;
                     self.rebuild_app_lists(); self.search_files(cx);
-                    self.sync_apps_window_width(window);
                     cx.notify();
                 }
             }
@@ -796,9 +801,9 @@ exec gtk-launch com.t3tools.T3Code"#;
                                 }
                                 cx.notify();
                             }))
-                            .on_click(cx.listener(move |_, _, window, _| {
-                                let _ = spawn_detached(&bin, &[]);
-                                window.remove_window();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.finish_launch(spawn_detached(&bin, &[]), window);
+                                cx.notify();
                             }))
                             .child("󰒓"),
                     );
@@ -828,9 +833,9 @@ exec gtk-launch com.t3tools.T3Code"#;
                                 }
                                 cx.notify();
                             }))
-                            .on_click(cx.listener(move |_, _, window, _| {
-                                let _ = spawn_detached(&bin, &[]);
-                                window.remove_window();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.finish_launch(spawn_detached(&bin, &[]), window);
+                                cx.notify();
                             }))
                             .child("󰉋"),
                     );
@@ -860,9 +865,9 @@ exec gtk-launch com.t3tools.T3Code"#;
                                 }
                                 cx.notify();
                             }))
-                            .on_click(cx.listener(move |_, _, window, _| {
-                                let _ = spawn_detached(&bin, &["--clipboard"]);
-                                window.remove_window();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.finish_launch(spawn_detached(&bin, &["--clipboard"]), window);
+                                cx.notify();
                             }))
                             .child("󰅍"),
                     );
@@ -892,9 +897,9 @@ exec gtk-launch com.t3tools.T3Code"#;
                                 }
                                 cx.notify();
                             }))
-                            .on_click(cx.listener(move |_, _, window, _| {
-                                let _ = spawn_detached(&bin, &["--power"]);
-                                window.remove_window();
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.finish_launch(spawn_detached(&bin, &["--power"]), window);
+                                cx.notify();
                             }))
                             .child("⏻"),
                     );
@@ -980,9 +985,9 @@ exec gtk-launch com.t3tools.T3Code"#;
                         "󰍛",
                         "Monitor de Recursos (myaku)",
                         p.ok,
-                        Box::new(move |_, window, _| {
-                            let _ = spawn_detached(&myaku_bin, &[]);
-                            window.remove_window();
+                        Box::new(move |this, window, cx| {
+                            this.finish_launch(spawn_detached(&myaku_bin, &[]), window);
+                            cx.notify();
                         }),
                     ))
                     // 2. T3 Code / Codex (Ctrl+T)
@@ -1012,7 +1017,6 @@ exec gtk-launch com.t3tools.T3Code"#;
 
     fn render_apps_mode(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let compact = self.is_compact;
 
         let mut header=div().flex().items_center().gap_1().px_3().pt_2().flex_shrink_0()
             .child(div().font_weight(FontWeight::BOLD).text_size(px(17.)).child("Mado"));
@@ -1020,14 +1024,34 @@ exec gtk-launch com.t3tools.T3Code"#;
             if let Some(app)=self.all_apps.iter().find(|a|&a.id==id){
                 let id=app.id.clone();let name=app.name.clone();
                 header=header.child(div().id(("moldura-pin",i)).cursor_pointer().size(px(30.)).flex().items_center().justify_center().rounded_md().bg(p.surface)
-                .hover(move|s|s.bg(p.selected)).child(app.icon)
+                .hover(move|s|s.bg(p.selected))
+                .child(match app.desktop_icon.path() {
+                    Some(path) => img(path.clone()).size(px(20.)).into_any_element(),
+                    None => div().child(name.trim().chars().next().unwrap_or('?').to_uppercase().to_string()).into_any_element(),
+                })
                 .on_hover(cx.listener(move|v,over:&bool,_,cx|{v.rail_hint=over.then(||name.clone());cx.notify();}))
-                .on_click(cx.listener(move|v,_,w,_|v.launch_by_id(&id,w))));
+                .on_click(cx.listener(move|v,_,w,cx| { v.launch_by_id(&id,w); cx.notify(); })));
             }
         }
         header=header.child(div().flex_1()).child(div().id("manage-mado").cursor_pointer().text_size(px(12.)).text_color(p.text_muted).hover(move|s|s.text_color(p.accent))
-        .child(if compact{"Organizar"}else{"Voltar"})
-        .on_click(cx.listener(|v,_,w,cx|{v.managing=!v.managing;v.filter=None;v.selected_idx=0;v.rebuild_app_lists();v.sync_apps_window_width(w);cx.notify();})));
+        .child(if !self.page.managing(){"Organizar"}else{"Voltar"})
+        .on_click(cx.listener(|v,_,_,cx|{
+            v.page = if v.page.managing() { AppsPage::Browse } else { AppsPage::Favorites };
+            v.filter=None;
+            v.selected_idx=0;
+            v.rebuild_app_lists();
+            cx.notify();
+        })));
+        let mut tabs = div().flex().px_3().gap_2().flex_shrink_0();
+        for (page, label) in [(AppsPage::Favorites, "Favoritos"), (AppsPage::Categories, "Categorias")] {
+            tabs = tabs.child(div().id(label).cursor_pointer().px_2().py_1().text_size(px(13.))
+                .border_b_2().border_color(if self.page == page { p.accent } else { p.bg })
+                .child(label).on_click(cx.listener(move |v,_,_,cx| {
+                    v.page = page;
+                    v.selected_idx = 0;
+                    cx.notify();
+                })));
+        }
         let mut index=div().id("mado-index").max_h(px(108.)).overflow_y_scroll().flex_shrink_0().flex().flex_wrap().px_2().border_y_1().border_color(p.border_subtle);
         for (i,cat) in std::iter::once(None).chain(self.categories().into_iter().map(Some)).enumerate(){
             let active=self.filter==cat;
@@ -1048,7 +1072,7 @@ exec gtk-launch com.t3tools.T3Code"#;
                 .justify_between()
                 .child(
                     div()
-                        .when(compact,|d|d.flex_1()).when(!compact,|d|d.w(px(260.)))
+                        .flex_1()
                         .h(px(30.0))
                         .px(px(10.0))
                         .rounded(px(p.radius))
@@ -1090,63 +1114,28 @@ exec gtk-launch com.t3tools.T3Code"#;
                                     .text_color(p.text_muted)
                                     .cursor_pointer()
                                     .hover(move |s| s.text_color(p.text))
-                                    .on_click(cx.listener(|this, _, window, cx| {
+                                    .on_click(cx.listener(|this, _, _, cx| {
                                         this.query.clear();
                                         this.rebuild_app_lists();
-                                        this.sync_apps_window_width(window);
                                         cx.notify();
                                     }))
                                     .child("×"),
                             )
                         }),
-                )
-                .when(!compact, |d| {
-                    let note = self
-                        .toast
-                        .as_ref()
-                        .map(|(m, err)| (m.clone(), *err))
-                        .or_else(|| self.rail_hint.clone().map(|h| (h, false)));
-                    d.when_some(note, |d, (msg, is_err)| {
-                        d.child(
-                            div()
-                                .px(px(9.0))
-                                .py(px(3.0))
-                                .rounded(px(99.0))
-                                .bg(p.surface)
-                                .border_1()
-                                .border_color(if is_err { p.danger } else { p.border_subtle })
-                                .text_size(okami_ui::typeface::text_px(10.0))
-                                .text_color(if is_err { p.danger } else { p.text_muted })
-                                .child(msg),
-                        )
-                    })
-                });
-
-            let vdiv = || {
-                div()
-                    .w(px(1.0))
-                    .my(px(10.0))
-                    .bg(p.border_subtle)
-                    .flex_shrink_0()
-            };
-
-            let mut cols_row = div()
-                .flex_1()
-                .w_full()
-                .pb(px(10.0))
-                .overflow_hidden()
-                .flex()
-                .flex_row()
-                .child(self.render_col_all(compact, cx));
-
-            if !compact {
-                cols_row = cols_row
-                    .child(vdiv())
-                    .child(self.render_col_favorites(cx))
-                    .child(vdiv())
-                    .child(self.render_col_categories(cx))
-                    .child(vdiv())
-                    .child(self.render_col_category_apps(cx));
+                );
+            let mut cols_row = div().flex_1().min_h_0().w_full().overflow_hidden().flex();
+            if self.page == AppsPage::Categories {
+                cols_row = cols_row.child(self.render_col_categories(cx));
+                cols_row = if self.query.is_empty() {
+                    cols_row.child(self.render_col_category_apps(cx))
+                } else {
+                    cols_row.child(self.render_col_all(cx))
+                };
+            } else {
+                cols_row = cols_row.child(self.render_col_all(cx));
+                if self.page == AppsPage::Favorites {
+                    cols_row = cols_row.child(self.render_col_favorites(cx));
+                }
             }
 
             div()
@@ -1165,11 +1154,17 @@ exec gtk-launch com.t3tools.T3Code"#;
                         .flex_col()
                         .child(header)
                         .child(search_row)
-                        .when(compact && self.query.is_empty(),|d|d.child(index))
+                        .when(self.page.managing(), |d| d.child(tabs))
+                        .when(!self.page.managing() && self.query.is_empty(),|d|d.child(index))
                         .child(cols_row)
                         .child(div().flex_shrink_0().flex().items_center().justify_between().border_t_1().border_color(p.border_subtle).px_3().py_2().text_size(px(12.)).text_color(p.text_muted)
+                        .when(self.toast.as_ref().is_some_and(|t| t.1), |d| d.text_color(p.danger))
                         .child(self.toast.as_ref().map(|t|t.0.clone()).or_else(||self.rail_hint.clone()).unwrap_or_else(||format!("{} itens",self.filtered_indices.len())))
-                        .child("↑ ↓ Navegar   ↵ Abrir   Esc Fechar")),
+                        .when(self.toast.is_none(), |d| d.child(if self.page.managing() {
+                            "Arraste ou use o botão direito"
+                        } else {
+                            "↑ ↓ Navegar   ↵ Abrir   Esc Fechar"
+                        }))),
                 )
                 .into_any_element()
         };
@@ -1192,21 +1187,20 @@ exec gtk-launch com.t3tools.T3Code"#;
         root
     }
 
-    fn render_col_all(&self, compact: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_col_all(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let calc_res = eval_calculator(&self.query);
         let count = self.filtered_indices.len();
         let scroll = self.all_scroll.clone();
 
         let mut col = div()
-            .when(compact,|d|d.flex_1().min_w_0()).when(!compact,|d|d.w(px(246.)))
+            .flex_1().min_w_0()
             .flex_shrink_0()
             .h_full()
             .px(px(6.0))
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .when(!compact,|d|d.child(div().px_2().py_1().text_size(px(11.)).text_color(p.text_muted).child("Todos")));
+            .overflow_hidden();
 
         if let Some(ans) = calc_res {
             let ans_copy = ans.clone();
@@ -1546,13 +1540,15 @@ exec gtk-launch com.t3tools.T3Code"#;
                     .hover(|s| if active { s } else { s.bg(p.hover) })
                     .on_hover(cx.listener(move |this, hov: &bool, _, cx| {
                         if *hov && this.active_category != c_val {
-                            this.active_category = c_val;
+                            this.selected_idx = 0;
+                        this.active_category = c_val;
                             this.rebuild_app_lists();
                             this.cat_scroll.scroll_to_item(0, ScrollStrategy::Top);
                             cx.notify();
                         }
                     }))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.selected_idx = 0;
                         this.active_category = c_val;
                         this.rebuild_app_lists();
                         this.cat_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1659,6 +1655,7 @@ exec gtk-launch com.t3tools.T3Code"#;
                         rows.push(
                             div()
                                 .id(("cat-app", vis_idx))
+                                .when(vis_idx == this.selected_idx, |d| d.bg(p.selected))
                                 .w_full()
                                 .h(px(28.0))
                                 .px(px(8.0))
@@ -2237,7 +2234,7 @@ impl Render for MadoView {
             .flex_col()
             .child(content)
             .when_some(self.tip.as_ref(),|d,(i,name)|d.child(div().absolute().left(px(56.)).top(px(52.+*i as f32*36.)).rounded_md().bg(p.surface).shadow_md().px_3().py_1().text_size(px(12.)).child(name.clone())))
-            .when_some(self.edit_cat.as_ref(),|d,(cat,name)|d.child(div().absolute().top(px(80.)).left(px(220.)).w(px(360.)).rounded_lg().shadow_lg().bg(p.surface).p_4().flex().flex_col().gap_2().child(if *cat==AppCategory::Custom(0){"Nova categoria"}else{"Renomear categoria"}).child(format!("{name}│")).child(div().text_size(px(12.)).text_color(p.text_muted).child("Enter   Salvar      Esc   Cancelar"))))
+            .when_some(self.edit_cat.as_ref(),|d,(cat,name)|d.child(div().absolute().top(px(80.)).left(px(80.)).w(px(360.)).rounded_lg().shadow_lg().bg(p.surface).p_4().flex().flex_col().gap_2().child(if *cat==AppCategory::Custom(0){"Nova categoria"}else{"Renomear categoria"}).child(format!("{name}│")).child(div().text_size(px(12.)).text_color(p.text_muted).child("Enter   Salvar      Esc   Cancelar"))))
     }
 }
 
@@ -2305,7 +2302,7 @@ pub fn run() {
     let _guard = PidGuard::acquire(mode_tag);
 
     let (win_w, win_h, app_id, title) = match mode {
-        MadoMode::Apps => (COMPACT_W, APPS_H, "mado", "mado — Apps"),
+        MadoMode::Apps => (AppsPage::default().width(), APPS_H, "mado", "mado — Apps"),
         MadoMode::Power => (580.0, 230.0, "mado-power", "mado — Energia"),
         MadoMode::Clipboard => (600.0, 490.0, "mado-clip", "mado — Clipboard"),
     };

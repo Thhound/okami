@@ -24,6 +24,7 @@ pub struct AudioState {
     pub outputs: usize,
     pub pct: u32,
     pub muted: bool,
+    pub playing: bool,
 }
 
 impl Default for AudioState {
@@ -32,11 +33,12 @@ impl Default for AudioState {
             outputs: 0,
             pct: 50,
             muted: false,
+            playing: false,
         }
     }
 }
 
-pub fn spawn_detached(program: &str, args: &[&str]) {
+pub fn try_spawn_detached(program: &str, args: &[&str]) -> bool {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .stdin(Stdio::null())
@@ -46,7 +48,54 @@ pub fn spawn_detached(program: &str, args: &[&str]) {
         thread::spawn(move || {
             let _ = child.wait();
         });
+        true
+    } else {
+        false
     }
+}
+
+pub fn spawn_detached(program: &str, args: &[&str]) {
+    let _ = try_spawn_detached(program, args);
+}
+
+fn clean_deleted_exe_path(path: &std::path::Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(stripped) = raw.strip_suffix(" (deleted)") {
+        PathBuf::from(stripped)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Resolve o executável `okami` de forma resiliente mesmo quando o binário em disco
+/// foi substituído durante uma atualização (quando `/proc/self/exe` ganha sufixo ` (deleted)`).
+pub fn resolve_okami_exe() -> Option<String> {
+    if let Ok(exe) = std::env::current_exe() {
+        let candidate = clean_deleted_exe_path(&exe);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        for name in ["okami", "obi"] {
+            let p = PathBuf::from(&home).join(".local/bin").join(name);
+            if p.is_file() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    Some("okami".into())
+}
+
+#[test]
+fn clean_deleted_exe_path_strips_linux_deleted_suffix() {
+    let stale = PathBuf::from("/home/user/.local/bin/okami (deleted)");
+    assert_eq!(
+        clean_deleted_exe_path(&stale),
+        PathBuf::from("/home/user/.local/bin/okami")
+    );
+    let fresh = PathBuf::from("/home/user/.local/bin/okami");
+    assert_eq!(clean_deleted_exe_path(&fresh), fresh);
 }
 
 pub fn read_audio_state() -> AudioState {
@@ -64,7 +113,59 @@ pub fn read_audio_state() -> AudioState {
         .and_then(|s| s.parse::<f32>().ok())
         .map(|v| (v * 100.0).round().max(0.0) as u32)
         .unwrap_or(0);
-    AudioState { pct, muted, outputs: OUTPUTS.load(std::sync::atomic::Ordering::Relaxed) }
+    let playing = !muted && pct > 0 && detect_audio_playing();
+    AudioState {
+        pct,
+        muted,
+        outputs: OUTPUTS.load(std::sync::atomic::Ordering::Relaxed),
+        playing,
+    }
+}
+
+fn parse_sink_inputs_playing(raw: &str) -> bool {
+    for block in raw.split("Sink Input #").skip(1) {
+        let mut corked = false;
+        let mut muted = false;
+        let mut is_event = false;
+        for line in block.lines() {
+            let t = line.trim();
+            if t == "Corked: yes" {
+                corked = true;
+            } else if t == "Mute: yes" {
+                muted = true;
+            } else if t.contains("media.role = \"event\"") {
+                is_event = true;
+            }
+        }
+        if !corked && !muted && !is_event {
+            return true;
+        }
+    }
+    false
+}
+
+fn detect_audio_playing() -> bool {
+    let Ok(out) = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["list", "sink-inputs"])
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    parse_sink_inputs_playing(&String::from_utf8_lossy(&out.stdout))
+}
+
+#[test]
+fn sink_inputs_parser_detects_active_music_and_ignores_corked_or_events() {
+    let active = "Sink Input #12\n\tCorked: no\n\tMute: no\n\tProperties:\n\t\tmedia.role = \"music\"\n";
+    assert!(parse_sink_inputs_playing(active));
+    let paused = "Sink Input #12\n\tCorked: yes\n\tMute: no\n";
+    assert!(!parse_sink_inputs_playing(paused));
+    let sfx = "Sink Input #13\n\tCorked: no\n\tMute: no\n\tProperties:\n\t\tmedia.role = \"event\"\n";
+    assert!(!parse_sink_inputs_playing(sfx));
 }
 
 pub fn adjust_volume(delta_up: bool) -> AudioState {
@@ -142,7 +243,6 @@ pub fn start_audio_watcher(on_audio: impl Fn(AudioState) + Send + 'static) {
                             devices=now;
                             OUTPUTS.store(devices.len(),std::sync::atomic::Ordering::Relaxed);
                             if let Some(next)=rows("sink-inputs"){streams=next;}
-                            if line.contains(" on sink-input ")&&devices.len()==last.outputs{continue;}
                             let cur = read_audio_state();
                             if cur != last {
                                 last = cur.clone();

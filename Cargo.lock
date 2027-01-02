@@ -3527,11 +3527,9 @@ dependencies = [
 name = "okami-bin"
 version = "0.3.0"
 dependencies = [
- "async-signal",
- "gpui",
- "gpui_platform",
  "okami-cho",
  "okami-core",
+ "okami-fumi",
  "okami-hibiki",
  "okami-koma",
  "okami-mado",
@@ -3541,10 +3539,6 @@ dependencies = [
  "okami-suzu",
  "okami-tana",
  "okami-theme",
- "okami-ui",
- "serde_json",
- "smol",
- "unicode-segmentation",
 ]
 
 [[package]]
@@ -3573,6 +3567,21 @@ dependencies = [
  "mlua",
  "okami-theme",
  "serde",
+ "unicode-segmentation",
+]
+
+[[package]]
+name = "okami-fumi"
+version = "0.3.0"
+dependencies = [
+ "async-signal",
+ "gpui",
+ "gpui_platform",
+ "okami-core",
+ "okami-theme",
+ "okami-ui",
+ "serde_json",
+ "smol",
  "unicode-segmentation",
 ]
 

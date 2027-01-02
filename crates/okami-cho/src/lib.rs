@@ -14,3 +14,4 @@ mod helpers;
 mod meter;
 mod bluetooth;
 mod keyboard;
+mod shortcuts;

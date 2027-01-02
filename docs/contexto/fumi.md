@@ -99,3 +99,10 @@ Criei uma nota temporária pelo teclado virtual, movi à lixeira e reabri o mesm
   - Checklists vivos (`Enter` continua `- [ ] ` e remove prefixo vazio; `Ctrl+Space` alterna), renomeação (`F2`) com proteção contra colisão e preservação de metadados, `★` nas fixadas na sidebar, carimbo de hora (`Ctrl+D`), estilização Markdown leve (`#`, `>`, `` `code` ``, `- [x]`), remoção do código morto `"c" if ctrl`, e botão `"MD"` na barra superior abrindo o `.md` atual via `xdg-open` após `flush()`.
 - Validação e limites — 13 testes unitários do `okami-bin` (Fumi) passaram com 0 avisos, incluindo `mark_wraps_selection_and_toggles_off_cleanly`, `checklist_enter_and_toggle_work` e `rename_note_files_moves_metadata_and_blocks_collision`.
 - Reversão — Restaurar `okami` do backup mais recente gerado pelo `integrations/install.sh`.
+
+## 02/01/2027 · Wave 3 · Extração para crate dedicada `okami-fumi` · implementada e validada
+
+- Contexto e motivo — Separar o Fumi do despachante `okami-bin`, concluindo o modelo onde todos os 10 aplicativos possuem sua própria crate enquanto preservam o processo OS isolado.
+- Decisão e alteração — Criada a crate `crates/okami-fumi` (`Cargo.toml`, `src/lib.rs`, `src/autosave.rs`, `src/note_files.rs`) e removidas as dependências de interface/editor de `crates/okami-bin/Cargo.toml`; `okami-bin/src/main.rs` agora despacha `AppId::Fumi => okami_fumi::run()`.
+- Validação e limites — `cargo test -p okami-fumi --locked` aprovado (13 passed, 0 failed, 0 avisos) e integrado à suíte completa do workspace.
+- Reversão — Restaurar `okami` do backup gerado pelo `integrations/install.sh` ou reverter o commit da Wave 3.
